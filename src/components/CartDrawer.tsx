@@ -94,6 +94,7 @@ function isElementHiddenOrInert(el: HTMLElement, stopAt?: HTMLElement | null): b
   while (cur && cur !== stopAt) {
     if (
       cur.hasAttribute?.('hidden') ||
+      (cur as unknown as { hidden?: boolean }).hidden === true ||
       cur.getAttribute?.('aria-hidden') === 'true' ||
       cur.hasAttribute?.('inert') ||
       (cur as unknown as { inert?: boolean }).inert === true ||
@@ -177,20 +178,32 @@ function findClosestDialog(el: HTMLElement | null): HTMLElement | null {
   return null;
 }
 
+function getActiveModalStack(): HTMLElement[] {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return [];
+  }
+  const modals = Array.from(
+    document.querySelectorAll('[role="dialog"][aria-modal="true"]')
+  ) as HTMLElement[];
+  return modals.filter(
+    (m) => !('isConnected' in m && m.isConnected === false) && !isElementHiddenOrInert(m)
+  );
+}
+
 function isCartDrawerTopmostModal(drawerEl: HTMLElement): boolean {
   if (typeof document === 'undefined') return true;
+  if (isElementHiddenOrInert(drawerEl)) return false;
+
+  const activeModals = getActiveModalStack();
+  const idx = activeModals.indexOf(drawerEl);
+  if (idx !== -1) {
+    return idx === activeModals.length - 1;
+  }
+
   const activeEl = document.activeElement as HTMLElement | null;
   const activeDialog = findClosestDialog(activeEl);
-  if (activeDialog && activeDialog !== drawerEl) {
+  if (activeDialog && activeDialog !== drawerEl && !isElementHiddenOrInert(activeDialog)) {
     return false;
-  }
-  if (typeof document.querySelectorAll === 'function') {
-    const modals = Array.from(
-      document.querySelectorAll('[role="dialog"][aria-modal="true"]')
-    ) as HTMLElement[];
-    if (modals.length > 0 && modals[modals.length - 1] !== drawerEl && modals.includes(drawerEl)) {
-      return false;
-    }
   }
   return true;
 }
@@ -296,6 +309,14 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     ) {
       previousFocusRef.current = activeBeforeOpen;
     }
+
+    const initialStack = getActiveModalStack();
+    const selfIdx = initialStack.indexOf(drawerEl);
+    const existingUnderlyingModals = new Set<HTMLElement>(
+      selfIdx !== -1
+        ? initialStack.slice(0, selfIdx)
+        : initialStack.filter((m) => m !== drawerEl && !drawerEl.contains(m))
+    );
 
     const restrictionsHandle = acquireOverlayRestrictions({
       overlayEl,
@@ -410,8 +431,31 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
       const opener = previousFocusRef.current;
       previousFocusRef.current = null;
+
+      const activeModals = getActiveModalStack();
+      const drawerIdx = activeModals.indexOf(drawerEl);
+      const hasHigherModal =
+        drawerIdx !== -1
+          ? drawerIdx < activeModals.length - 1
+          : activeModals.some(
+              (m) => m !== drawerEl && !drawerEl.contains(m) && !existingUnderlyingModals.has(m)
+            );
+      if (hasHigherModal) {
+        return;
+      }
+
       if (opener && isUsableFocusRestoreTarget(opener, drawerEl)) {
         opener.focus();
+        return;
+      }
+
+      const remainingModals = activeModals.filter((m) => m !== drawerEl && !drawerEl.contains(m));
+      const topRemainingModal = remainingModals[remainingModals.length - 1];
+      if (topRemainingModal) {
+        const nextFocusTarget =
+          getTabbableElements(topRemainingModal)[0] ||
+          (topRemainingModal.tabIndex >= 0 ? topRemainingModal : null);
+        nextFocusTarget?.focus();
       }
     };
   }, [isOpen, handleCloseDrawer]);

@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   X,
   Check,
@@ -11,6 +11,159 @@ import {
 } from 'lucide-react';
 import { Product, ShopifyVariant, ProductColor } from '../types';
 import { formatPrice } from '../lib/shopify';
+import { acquireOverlayRestrictions } from '../lib/overlay-restrictions';
+
+export type FallbackFocusTarget =
+  | HTMLElement
+  | null
+  | (() => HTMLElement | null | Array<HTMLElement | null>);
+
+function isElementHiddenOrInert(el: HTMLElement, stopAt?: HTMLElement | null): boolean {
+  const getComputed =
+    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
+      ? window.getComputedStyle
+      : null;
+
+  let cur: HTMLElement | null = el;
+  while (cur && cur !== stopAt) {
+    if (
+      cur.hasAttribute?.('hidden') ||
+      (cur as unknown as { hidden?: boolean }).hidden === true ||
+      cur.getAttribute?.('aria-hidden') === 'true' ||
+      cur.hasAttribute?.('inert') ||
+      (cur as unknown as { inert?: boolean }).inert === true ||
+      cur.style?.display === 'none' ||
+      cur.style?.visibility === 'hidden'
+    ) {
+      return true;
+    }
+    if (getComputed) {
+      try {
+        const computed = getComputed(cur);
+        if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) {
+          return true;
+        }
+      } catch {
+        // Ignore non-Element or detached computed style lookup failures
+      }
+    }
+    cur = cur.parentElement;
+  }
+  return false;
+}
+
+function isTabbableElement(el: HTMLElement, container: HTMLElement): boolean {
+  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
+  const tag = el.tagName?.toUpperCase();
+  if (tag === 'INPUT' && el.getAttribute?.('type') === 'hidden') return false;
+  const tabIndexAttr = el.getAttribute?.('tabindex');
+  if (tabIndexAttr !== null && tabIndexAttr !== undefined) {
+    const parsed = Number(tabIndexAttr);
+    if (!Number.isFinite(parsed) || parsed < 0) return false;
+  } else {
+    const isNativelyTabbable =
+      tag === 'BUTTON' ||
+      tag === 'INPUT' ||
+      tag === 'SELECT' ||
+      tag === 'TEXTAREA' ||
+      (tag === 'A' && el.hasAttribute?.('href'));
+    if (!isNativelyTabbable) return false;
+  }
+  return !isElementHiddenOrInert(el, container);
+}
+
+function getTabbableElements(container: HTMLElement): HTMLElement[] {
+  const candidates: HTMLElement[] =
+    typeof container.querySelectorAll === 'function'
+      ? (Array.from(
+          container.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')
+        ) as HTMLElement[])
+      : (() => {
+          const collected: HTMLElement[] = [];
+          const walk = (node: Node) => {
+            const children = (node as HTMLElement).children
+              ? Array.from((node as HTMLElement).children)
+              : Array.from(node.childNodes || []);
+            for (const child of children) {
+              if (child.nodeType === 1) {
+                collected.push(child as HTMLElement);
+                walk(child);
+              }
+            }
+          };
+          walk(container);
+          return collected;
+        })();
+
+  return candidates.filter((el) => isTabbableElement(el, container));
+}
+
+function isUsableFocusRestoreTarget(el: HTMLElement, modalEl: HTMLElement): boolean {
+  if (!el || typeof el.focus !== 'function') return false;
+  if (typeof document === 'undefined') return false;
+  if (el === document.body || el === document.documentElement) return false;
+  if (modalEl.contains(el)) return false;
+  if ('isConnected' in el && el.isConnected === false) return false;
+  if (document.body && typeof document.body.contains === 'function' && !document.body.contains(el)) {
+    return false;
+  }
+  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
+  if (isElementHiddenOrInert(el)) return false;
+  return true;
+}
+
+function findClosestDialog(el: HTMLElement | null): HTMLElement | null {
+  let cur: HTMLElement | null = el;
+  while (cur) {
+    const role = cur.getAttribute?.('role');
+    if (role === 'dialog' || role === 'alertdialog') return cur;
+    cur = cur.parentElement;
+  }
+  return null;
+}
+
+function getActiveModalStack(): HTMLElement[] {
+  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
+    return [];
+  }
+  const modals = Array.from(
+    document.querySelectorAll('[role="dialog"][aria-modal="true"]')
+  ) as HTMLElement[];
+  return modals.filter(
+    (m) => !('isConnected' in m && m.isConnected === false) && !isElementHiddenOrInert(m)
+  );
+}
+
+function isProductModalTopmost(modalEl: HTMLElement): boolean {
+  if (typeof document === 'undefined') return true;
+  if (isElementHiddenOrInert(modalEl)) return false;
+
+  const activeModals = getActiveModalStack();
+  const idx = activeModals.indexOf(modalEl);
+  if (idx !== -1) {
+    return idx === activeModals.length - 1;
+  }
+
+  return activeModals.length === 0;
+}
+
+function hasHigherActiveModal(
+  modalEl: HTMLElement,
+  existingUnderlyingModals?: Set<HTMLElement>
+): boolean {
+  if (typeof document === 'undefined') return false;
+  const activeModals = getActiveModalStack();
+  const idx = activeModals.indexOf(modalEl);
+  if (idx !== -1) {
+    return idx < activeModals.length - 1;
+  }
+  return activeModals.some(
+    (m) =>
+      m !== modalEl &&
+      !modalEl.contains(m) &&
+      !(existingUnderlyingModals && existingUnderlyingModals.has(m))
+  );
+}
 
 interface ProductModalProps {
   product: Product | null;
@@ -19,6 +172,7 @@ interface ProductModalProps {
   onToggleWishlist: (product: Product) => void;
   onAddToCart: (product: Product, variant: ShopifyVariant, quantity: number) => void;
   onClose: () => void;
+  fallbackFocusTarget?: FallbackFocusTarget;
 }
 
 export const ProductModal: React.FC<ProductModalProps> = ({
@@ -28,25 +182,66 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   onToggleWishlist,
   onAddToCart,
   onClose,
+  fallbackFocusTarget,
 }) => {
-  if (!product) return null;
-
+  const productId = product?.id ?? null;
+  const [trackedProductId, setTrackedProductId] = useState<string | null>(productId);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [userSelectedImage, setUserSelectedImage] = useState<string | null>(null);
   const [selectedSize, setSelectedSize] = useState<string>(
-    product.sizes.length > 0 ? product.sizes[0] : ''
+    product && product.sizes.length > 0 ? product.sizes[0] : ''
   );
   const [selectedColor, setSelectedColor] = useState<ProductColor | undefined>(
-    product.colors && product.colors.length > 0 ? product.colors[0] : undefined
+    product && product.colors && product.colors.length > 0 ? product.colors[0] : undefined
   );
   const [quantity, setQuantity] = useState<number>(1);
   const [isAdded, setIsAdded] = useState(false);
 
-  // Map chosen options to the exact Shopify variant
-  const selectedVariant = useMemo(() => {
-    if (!product.variants || product.variants.length === 0) return null;
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusTargetRef = useRef<FallbackFocusTarget | undefined>(fallbackFocusTarget);
+  if (product) {
+    fallbackFocusTargetRef.current = fallbackFocusTarget;
+  }
 
-    const match = product.variants.find((v) => {
+  const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const handleClose = useCallback(() => {
+    onCloseRef.current();
+  }, []);
+
+  if (productId !== trackedProductId) {
+    setTrackedProductId(productId);
+    setSelectedImageIndex(0);
+    setUserSelectedImage(null);
+    setSelectedSize(product && product.sizes.length > 0 ? product.sizes[0] : '');
+    setSelectedColor(
+      product && product.colors && product.colors.length > 0 ? product.colors[0] : undefined
+    );
+    setQuantity(1);
+    setIsAdded(false);
+  }
+
+  // Clear pending "Added" confirmation timer on unmount or product change
+  useEffect(() => {
+    return () => {
+      if (addedTimerRef.current) {
+        clearTimeout(addedTimerRef.current);
+        addedTimerRef.current = null;
+      }
+    };
+  }, [productId]);
+
+  // Map chosen options to the exact Shopify variant
+  const productVariants = product?.variants;
+  const selectedVariant = useMemo(() => {
+    if (!productVariants || productVariants.length === 0) return null;
+
+    const match = productVariants.find((v) => {
       const matchSize = selectedSize
         ? v.selectedOptions.some(
             (so) => ['size', 'sizes'].includes(so.name.toLowerCase()) && so.value === selectedSize
@@ -61,20 +256,227 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       return matchSize && matchColor;
     });
 
-    return match || product.variants[0];
-  }, [product.variants, selectedSize, selectedColor]);
+    return match || productVariants[0];
+  }, [productVariants, selectedSize, selectedColor]);
 
   // Synchronize variant image with modal gallery when colour/variant changes
+  const productImages = product?.images;
   useEffect(() => {
+    if (!product) return;
     setUserSelectedImage(null);
     if (selectedVariant?.image?.url) {
-      const raw = product.images && product.images.length > 0 ? product.images : [];
+      const raw = productImages && productImages.length > 0 ? productImages : [];
       const idx = raw.indexOf(selectedVariant.image.url);
       if (idx !== -1) {
         setSelectedImageIndex(idx);
       }
     }
-  }, [selectedVariant?.id, selectedVariant?.image?.url, product.images]);
+  }, [product, selectedVariant?.id, selectedVariant?.image?.url, productImages]);
+
+  const isOpen = Boolean(product);
+
+  // Modal dialog focus management, scoped Escape, Tab containment, and background isolation
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+
+    const modalEl = modalRef.current;
+    const overlayEl = overlayRef.current;
+    if (!modalEl || !overlayEl) return;
+
+    const activeBeforeOpen = document.activeElement as HTMLElement | null;
+    if (
+      activeBeforeOpen &&
+      activeBeforeOpen !== document.body &&
+      activeBeforeOpen !== document.documentElement &&
+      !modalEl.contains(activeBeforeOpen)
+    ) {
+      previousFocusRef.current = activeBeforeOpen;
+    } else {
+      previousFocusRef.current = null;
+    }
+
+    const initialStack = getActiveModalStack();
+    const selfIdx = initialStack.indexOf(modalEl);
+    const existingUnderlyingModals = new Set<HTMLElement>(
+      selfIdx !== -1
+        ? initialStack.slice(0, selfIdx)
+        : initialStack.filter((m) => m !== modalEl && !modalEl.contains(m))
+    );
+
+    const restrictionsHandle = acquireOverlayRestrictions({
+      overlayEl,
+      doc: document,
+      lockScroll: true,
+      ownerLabel: 'product-modal',
+    });
+
+    const moveInitialFocus = () => {
+      const closeBtn = closeButtonRef.current;
+      if (closeBtn && !closeBtn.disabled && !isElementHiddenOrInert(closeBtn, modalEl)) {
+        closeBtn.focus();
+        return;
+      }
+      const tabbables = getTabbableElements(modalEl);
+      if (tabbables.length > 0) {
+        tabbables[0].focus();
+        return;
+      }
+      modalEl.focus();
+    };
+    moveInitialFocus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        (e as unknown as { isComposing?: boolean }).isComposing ||
+        e.keyCode === 229
+      ) {
+        return;
+      }
+      if (!isProductModalTopmost(modalEl)) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        const target = e.target as HTMLElement | null;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const targetDialog = findClosestDialog(target);
+        if (targetDialog && targetDialog !== modalEl) {
+          return;
+        }
+        if (
+          target &&
+          !overlayEl.contains(target) &&
+          target !== document.body &&
+          target !== document.documentElement
+        ) {
+          return;
+        }
+        if (
+          target?.getAttribute?.('aria-expanded') === 'true' ||
+          activeEl?.getAttribute?.('aria-expanded') === 'true'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
+        const tabbables = getTabbableElements(modalEl);
+        if (tabbables.length === 0) {
+          e.preventDefault();
+          modalEl.focus();
+          return;
+        }
+
+        const activeEl = document.activeElement as HTMLElement | null;
+        const first = tabbables[0];
+        const last = tabbables[tabbables.length - 1];
+
+        if (!activeEl || !modalEl.contains(activeEl)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+
+        if (e.shiftKey) {
+          if (activeEl === first || activeEl === modalEl) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    const handleFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (modalEl.contains(target)) return;
+      if (!isProductModalTopmost(modalEl)) return;
+      moveInitialFocus();
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
+
+      restrictionsHandle.release();
+
+      const opener = previousFocusRef.current;
+      previousFocusRef.current = null;
+      const fallbackResolver = fallbackFocusTargetRef.current;
+
+      if (hasHigherActiveModal(modalEl, existingUnderlyingModals)) {
+        return;
+      }
+
+      if (opener && isUsableFocusRestoreTarget(opener, modalEl)) {
+        opener.focus();
+        return;
+      }
+
+      const rawFallback =
+        typeof fallbackResolver === 'function' ? fallbackResolver() : fallbackResolver;
+      const candidates = Array.isArray(rawFallback) ? rawFallback : [rawFallback];
+      for (const candidate of candidates) {
+        if (candidate && isUsableFocusRestoreTarget(candidate, modalEl)) {
+          candidate.focus();
+          return;
+        }
+      }
+    };
+  }, [isOpen, handleClose]);
+
+  const images = useMemo(() => {
+    const raw = productImages && productImages.length > 0 ? productImages : [];
+    const unique = Array.from(new Set(raw.filter(Boolean)));
+    return unique.length > 0
+      ? unique
+      : ['https://images.unsplash.com/photo-1558769132-cb1aea458c5e?auto=format&fit=crop&w=800&q=80'];
+  }, [productImages]);
+
+  // Parse description into well-spaced, highly readable paragraphs and bullet sections
+  const productDescription = product?.description;
+  const productDescriptionHtml = product?.descriptionHtml;
+  const descriptionSections = useMemo(() => {
+    if (productDescriptionHtml && productDescriptionHtml.trim()) {
+      const clean = productDescriptionHtml
+        .replace(/<\/(p|div|ul|ol|li)>/gi, '\n\n')
+        .replace(/<br\s*\/?>\s*<br\s*\/?>/gi, '\n\n')
+        .replace(/<br\s*\/?>/gi, '\n')
+        .replace(/<[^>]+>/g, '');
+      const parts = clean
+        .split(/\n\s*\n/)
+        .map((s) => s.trim())
+        .filter(Boolean);
+      if (parts.length > 0) return parts;
+    }
+
+    if (!productDescription) return [];
+
+    const spaced = productDescription
+      .replace(/\r\n/g, '\n')
+      .replace(/([a-z0-9])\.([A-Z])/g, '$1.\n\n$2')
+      .replace(/(fit|label|standards|needed|dryclean)(Product|Care|EU representative|Product information)/g, '$1\n\n$2')
+      .replace(/(Product features|Care instructions|Product information):?/g, '\n\n$1');
+
+    return spaced
+      .split(/\n\s*\n/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }, [productDescription, productDescriptionHtml]);
+
+  if (!product) return null;
 
   const isAvailable = selectedVariant ? selectedVariant.availableForSale : product.availableForSale;
 
@@ -99,57 +501,36 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     if (!selectedVariant || !isAvailable) return;
     onAddToCart(product, selectedVariant, quantity);
     setIsAdded(true);
-    setTimeout(() => setIsAdded(false), 2000);
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+    }
+    addedTimerRef.current = setTimeout(() => {
+      setIsAdded(false);
+      addedTimerRef.current = null;
+    }, 2000);
   };
 
-  const images = useMemo(() => {
-    const raw = product.images && product.images.length > 0 ? product.images : [];
-    const unique = Array.from(new Set(raw.filter(Boolean)));
-    return unique.length > 0
-      ? unique
-      : ['https://images.unsplash.com/photo-1558769132-cb1aea458c5e?auto=format&fit=crop&w=800&q=80'];
-  }, [product.images]);
-
-  // Parse description into well-spaced, highly readable paragraphs and bullet sections
-  const descriptionSections = useMemo(() => {
-    if (product.descriptionHtml && product.descriptionHtml.trim()) {
-      const clean = product.descriptionHtml
-        .replace(/<\/(p|div|ul|ol|li)>/gi, '\n\n')
-        .replace(/<br\s*\/?>\s*<br\s*\/?>/gi, '\n\n')
-        .replace(/<br\s*\/?>/gi, '\n')
-        .replace(/<[^>]+>/g, '');
-      const parts = clean
-        .split(/\n\s*\n/)
-        .map((s) => s.trim())
-        .filter(Boolean);
-      if (parts.length > 0) return parts;
-    }
-
-    if (!product.description) return [];
-
-    const spaced = product.description
-      .replace(/\r\n/g, '\n')
-      .replace(/([a-z0-9])\.([A-Z])/g, '$1.\n\n$2')
-      .replace(/(fit|label|standards|needed|dryclean)(Product|Care|EU representative|Product information)/g, '$1\n\n$2')
-      .replace(/(Product features|Care instructions|Product information):?/g, '\n\n$1');
-
-    return spaced
-      .split(/\n\s*\n/)
-      .map((s) => s.trim())
-      .filter(Boolean);
-  }, [product.description, product.descriptionHtml]);
-
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 lg:p-8 bg-black/60 backdrop-blur-md overflow-y-auto">
+    <div
+      ref={overlayRef}
+      className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 lg:p-8 bg-black/60 backdrop-blur-md overflow-y-auto"
+    >
       <div
+        ref={modalRef}
         id="product-modal-container"
-        className="relative w-full max-w-4xl rounded-2xl sm:rounded-3xl bg-white border border-[#e2e8f0] shadow-2xl overflow-hidden my-auto max-h-[92vh] flex flex-col text-[#0f172a] font-sans"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="product-modal-heading"
+        tabIndex={-1}
+        className="relative w-full max-w-4xl rounded-2xl sm:rounded-3xl bg-white border border-[#e2e8f0] shadow-2xl overflow-hidden my-auto max-h-[92vh] flex flex-col text-[#0f172a] font-sans focus-visible:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Close Button */}
         <button
+          ref={closeButtonRef}
           id="close-product-modal-btn"
-          onClick={onClose}
+          type="button"
+          onClick={handleClose}
           className="absolute top-4 right-4 z-20 p-2.5 rounded-full bg-white/90 text-[#64748b] hover:text-[#0f172a] border border-[#e2e8f0] hover:border-red-600 transition-colors cursor-pointer shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
           aria-label="Close dialog"
         >
@@ -238,7 +619,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                   )}
                 </div>
 
-                <h1 className="text-xl sm:text-2xl font-heading font-extrabold text-[#0f172a] leading-tight tracking-tight">
+                <h1
+                  id="product-modal-heading"
+                  className="text-xl sm:text-2xl font-heading font-extrabold text-[#0f172a] leading-tight tracking-tight"
+                >
                   {product.title}
                 </h1>
                 <p className="text-xs text-[#64748b] mt-1">{product.tagline}</p>
