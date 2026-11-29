@@ -203,6 +203,21 @@ export default function App() {
   const [isTrackOrderOpen, setIsTrackOrderOpen] = useState(false);
   const [isCustomerPortalOpen, setIsCustomerPortalOpen] = useState(false);
   const [selectedProduct, setSelectedProduct] = useState<Product | null>(null);
+  const [productModalSource, setProductModalSource] = useState<'wishlist-drawer' | null>(null);
+
+  const getWishlistFallbackFocusTarget = useCallback(() => {
+    if (typeof document === 'undefined') return null;
+    return [
+      document.getElementById('wishlist-drawer-btn'),
+      document.getElementById('mobile-menu-btn'),
+    ];
+  }, []);
+
+  useEffect(() => {
+    if (!selectedProduct) {
+      setProductModalSource(null);
+    }
+  }, [selectedProduct]);
 
   // Authenticated Shopify Customer Session State (managed by authoritative SessionVerificationCoordinator)
   const [sessionVerifState, setSessionVerifState] = useState<SessionVerificationState>(() =>
@@ -1139,17 +1154,52 @@ export default function App() {
         customerAccountUrl={SHOPIFY_CUSTOMER_ACCOUNT_URL}
       />
 
+      {/* Wishlist Drawer */}
+      <WishlistDrawer
+        isOpen={isWishlistOpen}
+        onClose={() => setIsWishlistOpen(false)}
+        wishlist={wishlist}
+        currency={currency}
+        onRemoveFromWishlist={handleToggleWishlist}
+        onAddToCart={(prod) => {
+          setProductModalSource('wishlist-drawer');
+          setSelectedProduct(prod);
+        }}
+        onQuickView={(p) => navigateTo(`/products/${p.handle}`)}
+        isWishlistDisabled={isWishlistDisabled}
+        isSessionVerifying={isVerifyingSession}
+        onRetrySession={sessionVerifState.isLogoutInProgress ? undefined : handleRetrySession}
+      />
+
+      {/* Shopify Customer Account & Wishlist Modal */}
+      <CustomerPortalModal
+        isOpen={isCustomerPortalOpen}
+        onClose={() => setIsCustomerPortalOpen(false)}
+        savedProducts={wishlist}
+        currency={currency}
+        onAddToCart={(prod) => {
+          setProductModalSource(null);
+          setSelectedProduct(prod);
+        }}
+        onRemoveFromWishlist={handleToggleWishlist}
+        customerAccountUrl={SHOPIFY_CUSTOMER_ACCOUNT_URL}
+      />
+
       {/* Quick View / Full Product Details Modal (available as secondary quick preview on non-product routes) */}
-      {route.view !== 'product' && selectedProduct && (
-        <ProductModal
-          product={selectedProduct}
-          currency={currency}
-          isWishlisted={isProductInWishlist(selectedProduct.id)}
-          onToggleWishlist={handleToggleWishlist}
-          onAddToCart={(prod, variant, qty) => handleAddToCart(prod, variant, qty)}
-          onClose={() => setSelectedProduct(null)}
-        />
-      )}
+      <ProductModal
+        product={route.view !== 'product' ? selectedProduct : null}
+        currency={currency}
+        isWishlisted={selectedProduct ? isProductInWishlist(selectedProduct.id) : false}
+        onToggleWishlist={handleToggleWishlist}
+        onAddToCart={(prod, variant, qty) => handleAddToCart(prod, variant, qty)}
+        onClose={() => {
+          setSelectedProduct(null);
+          setProductModalSource(null);
+        }}
+        fallbackFocusTarget={
+          productModalSource === 'wishlist-drawer' ? getWishlistFallbackFocusTarget : undefined
+        }
+      />
 
       {/* Shopify Cart Drawer */}
       <CartDrawer
@@ -1173,35 +1223,6 @@ export default function App() {
         onClose={() => setIsCheckoutOpen(false)}
         cart={shopifyCart}
         currency={currency}
-      />
-
-      {/* Wishlist Drawer */}
-      <WishlistDrawer
-        isOpen={isWishlistOpen}
-        onClose={() => setIsWishlistOpen(false)}
-        wishlist={wishlist}
-        currency={currency}
-        onRemoveFromWishlist={handleToggleWishlist}
-        onAddToCart={(prod) => {
-          setSelectedProduct(prod);
-        }}
-        onQuickView={(p) => navigateTo(`/products/${p.handle}`)}
-        isWishlistDisabled={isWishlistDisabled}
-        isSessionVerifying={isVerifyingSession}
-        onRetrySession={sessionVerifState.isLogoutInProgress ? undefined : handleRetrySession}
-      />
-
-      {/* Shopify Customer Account & Wishlist Modal */}
-      <CustomerPortalModal
-        isOpen={isCustomerPortalOpen}
-        onClose={() => setIsCustomerPortalOpen(false)}
-        savedProducts={wishlist}
-        currency={currency}
-        onAddToCart={(prod) => {
-          setSelectedProduct(prod);
-        }}
-        onRemoveFromWishlist={handleToggleWishlist}
-        customerAccountUrl={SHOPIFY_CUSTOMER_ACCOUNT_URL}
       />
 
       {/* Sizing & FAQ Modal */}
