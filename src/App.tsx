@@ -1169,6 +1169,7 @@ export default function App() {
         isWishlistDisabled={isWishlistDisabled}
         isSessionVerifying={isVerifyingSession}
         onRetrySession={sessionVerifState.isLogoutInProgress ? undefined : handleRetrySession}
+        fallbackFocusTarget={getWishlistFallbackFocusTarget}
       />
 
       {/* Shopify Customer Account & Wishlist Modal */}
