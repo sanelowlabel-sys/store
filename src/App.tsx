@@ -19,6 +19,7 @@ import { MerchLoader, MerchProductSkeleton } from './components/MerchLoader';
 import { ShopifySetupBanner } from './components/ShopifySetupBanner';
 import {
   createStoreCartCheckoutCoordinator,
+  type AddToCartResult,
   type StoreCartCheckoutCoordinator,
   type StoreCartState,
 } from './lib/checkout-prep';
@@ -573,13 +574,29 @@ export default function App() {
     product: Product,
     variant: ShopifyVariant,
     quantity: number = 1
-  ) => {
-    await cartCoordinatorRef.current?.addToCart({
-      productTitle: product.title,
-      variantId: variant.id,
-      variantTitle: variant.title,
-      quantity,
-    });
+  ): Promise<AddToCartResult> => {
+    if (!cartCoordinatorRef.current) {
+      return { success: false };
+    }
+    try {
+      const cart = await cartCoordinatorRef.current.addToCart({
+        productTitle: product.title,
+        variantId: variant.id,
+        variantTitle: variant.title,
+        quantity,
+      });
+      if (
+        cart &&
+        typeof cart.id === 'string' &&
+        cart.id.trim().length > 0 &&
+        Array.isArray(cart.lines)
+      ) {
+        return { success: true, cart };
+      }
+      return { success: false };
+    } catch {
+      return { success: false };
+    }
   };
 
   const handleUpdateCartQuantity = async (lineId: string, quantity: number) => {
@@ -818,6 +835,7 @@ export default function App() {
               isWishlisted={isProductInWishlist(activeProductPage.id)}
               onToggleWishlist={handleToggleWishlist}
               onAddToCart={handleAddToCart}
+              isAddToCartPending={cartState.isAddPending}
               onBackToCatalogue={() => navigateTo('/')}
               onRetryVariants={() => {
                 if (route.handle) {
@@ -1193,6 +1211,7 @@ export default function App() {
         isWishlisted={selectedProduct ? isProductInWishlist(selectedProduct.id) : false}
         onToggleWishlist={handleToggleWishlist}
         onAddToCart={(prod, variant, qty) => handleAddToCart(prod, variant, qty)}
+        isAddToCartPending={cartState.isAddPending}
         onClose={() => {
           setSelectedProduct(null);
           setProductModalSource(null);
