@@ -1,0 +1,1586 @@
+import { describe, it } from 'node:test';
+import assert from 'node:assert/strict';
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { ProductModal } from '../src/components/ProductModal';
+import { ProductPage } from '../src/components/ProductPage';
+import {
+  ADD_TO_BAG_ERROR_MESSAGE,
+  createStoreCartCheckoutCoordinator,
+  isConfirmedAddToCartResult,
+  type AddToCartResult,
+} from '../src/lib/checkout-prep';
+import type { Product, ShopifyCart, ShopifyVariant } from '../src/types';
+
+function createDeferred<T>() {
+  let resolve!: (val: T) => void;
+  let reject!: (err: unknown) => void;
+  const promise = new Promise<T>((res, rej) => {
+    resolve = res;
+    reject = rej;
+  });
+  return { promise, resolve, reject };
+}
+
+function makeProduct(overrides: Partial<Product> = {}): Product {
+  const variants: ShopifyVariant[] = [
+    {
+      id: 'gid://shopify/ProductVariant/var-m-black',
+      title: 'M / Obsidian Black',
+      availableForSale: true,
+      sku: 'SNL-HD-M-BLK',
+      price: { amount: '85.00', currencyCode: 'USD' },
+      compareAtPrice: { amount: '110.00', currencyCode: 'USD' },
+      selectedOptions: [
+        { name: 'Size', value: 'M' },
+        { name: 'Color', value: 'Obsidian Black' },
+      ],
+      image: { url: 'https://cdn.example.com/hoodie-black.jpg', altText: 'Obsidian Black' },
+    },
+    {
+      id: 'gid://shopify/ProductVariant/var-xl-crimson',
+      title: 'XL / Crimson',
+      availableForSale: true,
+      sku: 'SNL-HD-XL-RED',
+      price: { amount: '95.00', currencyCode: 'USD' },
+      compareAtPrice: null,
+      selectedOptions: [
+        { name: 'Size', value: 'XL' },
+        { name: 'Color', value: 'Crimson' },
+      ],
+      image: { url: 'https://cdn.example.com/hoodie-crimson.jpg', altText: 'Crimson' },
+    },
+    {
+      id: 'gid://shopify/ProductVariant/var-s-soldout',
+      title: 'S / Obsidian Black',
+      availableForSale: false,
+      sku: 'SNL-HD-S-BLK',
+      price: { amount: '85.00', currencyCode: 'USD' },
+      compareAtPrice: null,
+      selectedOptions: [
+        { name: 'Size', value: 'S' },
+        { name: 'Color', value: 'Obsidian Black' },
+      ],
+      image: { url: 'https://cdn.example.com/hoodie-black.jpg', altText: 'Obsidian Black' },
+    },
+  ];
+
+  return {
+    id: 'gid://shopify/Product/prod-hoodie',
+    shopifyId: 'gid://shopify/Product/prod-hoodie',
+    handle: 'heavyweight-logo-hoodie',
+    title: 'Heavyweight Logo Hoodie',
+    tagline: '480gsm French Terry Capsule',
+    category: 'hoodies-fleece',
+    dropCollection: "Summer '26 Drop",
+    sku: 'SNL-HD-001',
+    priceAmount: 85,
+    compareAtPriceAmount: 110,
+    currencyCode: 'USD',
+    priceUSD: 85,
+    compareAtPriceUSD: 110,
+    discountPercent: 23,
+    availableForSale: true,
+    totalVariantsCount: variants.length,
+    isPreOrder: false,
+    description: 'Heavyweight fleece crafted for tours.',
+    features: ['480gsm cotton'],
+    fabricSpecs: [],
+    sizingDetails: [],
+    sizes: ['M', 'XL', 'S'],
+    colors: [
+      { name: 'Obsidian Black', hex: '#0f172a' },
+      { name: 'Crimson', hex: '#dc2626' },
+    ],
+    images: [
+      'https://cdn.example.com/hoodie-black.jpg',
+      'https://cdn.example.com/hoodie-crimson.jpg',
+    ],
+    variants,
+    options: [
+      { name: 'Size', values: ['M', 'XL', 'S'] },
+      { name: 'Color', values: ['Obsidian Black', 'Crimson'] },
+    ],
+    tags: ["Summer '26 Drop"],
+    reviews: [],
+    ...overrides,
+  };
+}
+
+function makeSecondProduct(): Product {
+  return makeProduct({
+    id: 'gid://shopify/Product/prod-cap',
+    shopifyId: 'gid://shopify/Product/prod-cap',
+    handle: 'sanelow-tour-cap',
+    title: 'Sanelow Tour Cap',
+    tagline: 'Structured 6-Panel Twill',
+    category: 'headwear',
+    sku: 'SNL-CAP-01',
+    priceAmount: 38,
+    compareAtPriceAmount: undefined,
+    sizes: ['One Size'],
+    colors: [{ name: 'Chalk White', hex: '#f8fafc' }],
+    images: ['https://cdn.example.com/cap.jpg'],
+    variants: [
+      {
+        id: 'gid://shopify/ProductVariant/var-cap-one',
+        title: 'One Size / Chalk White',
+        availableForSale: true,
+        sku: 'SNL-CAP-01',
+        price: { amount: '38.00', currencyCode: 'USD' },
+        compareAtPrice: null,
+        selectedOptions: [
+          { name: 'Size', value: 'One Size' },
+          { name: 'Color', value: 'Chalk White' },
+        ],
+        image: { url: 'https://cdn.example.com/cap.jpg' },
+      },
+    ],
+  });
+}
+
+function makeCart(overrides: Partial<ShopifyCart> = {}): ShopifyCart {
+  return {
+    id: 'gid://shopify/Cart/cart-atb-1',
+    checkoutUrl: 'https://sx71id-uy.myshopify.com/cart/c/atb-1',
+    totalQuantity: 1,
+    cost: {
+      subtotalAmount: { amount: '85.00', currencyCode: 'USD' },
+      totalAmount: { amount: '85.00', currencyCode: 'USD' },
+      totalTaxAmount: null,
+      totalDutyAmount: null,
+    },
+    discountCodes: [],
+    lines: [
+      {
+        id: 'gid://shopify/CartLine/line-1',
+        quantity: 1,
+        cost: {
+          amountPerQuantity: { amount: '85.00', currencyCode: 'USD' },
+          subtotalAmount: { amount: '85.00', currencyCode: 'USD' },
+          totalAmount: { amount: '85.00', currencyCode: 'USD' },
+        },
+        merchandise: {
+          id: 'gid://shopify/ProductVariant/var-m-black',
+          title: 'M / Obsidian Black',
+          availableForSale: true,
+          sku: 'SNL-HD-M-BLK',
+          selectedOptions: [
+            { name: 'Size', value: 'M' },
+            { name: 'Color', value: 'Obsidian Black' },
+          ],
+          price: { amount: '85.00', currencyCode: 'USD' },
+          product: {
+            id: 'gid://shopify/Product/prod-hoodie',
+            title: 'Heavyweight Logo Hoodie',
+            handle: 'heavyweight-logo-hoodie',
+          },
+        },
+        discountAllocations: [],
+      },
+    ],
+    ...overrides,
+  };
+}
+
+class MockNode {
+  nodeType: number;
+  parentNode: MockNode | null = null;
+  childNodes: MockNode[] = [];
+  ownerDocument: MockDocument;
+  listeners: Record<string, Array<{ fn: (ev: any) => void; capture: boolean }>> = {};
+
+  constructor(nodeType: number, ownerDocument: MockDocument) {
+    this.nodeType = nodeType;
+    this.ownerDocument = ownerDocument;
+  }
+
+  get parentElement(): MockElement | null {
+    return this.parentNode instanceof MockElement ? this.parentNode : null;
+  }
+
+  get children(): MockElement[] {
+    return this.childNodes.filter((n): n is MockElement => n instanceof MockElement);
+  }
+
+  get firstChild(): MockNode | null {
+    return this.childNodes[0] || null;
+  }
+
+  get lastChild(): MockNode | null {
+    return this.childNodes[this.childNodes.length - 1] || null;
+  }
+
+  get nextSibling(): MockNode | null {
+    if (!this.parentNode) return null;
+    const idx = this.parentNode.childNodes.indexOf(this);
+    return idx >= 0 ? this.parentNode.childNodes[idx + 1] || null : null;
+  }
+
+  get isConnected(): boolean {
+    let cur: MockNode | null = this;
+    while (cur) {
+      if (cur === this.ownerDocument) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  appendChild(child: MockNode): MockNode {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    this.childNodes.push(child);
+    return child;
+  }
+
+  insertBefore(child: MockNode, ref: MockNode | null): MockNode {
+    if (child.parentNode) child.parentNode.removeChild(child);
+    child.parentNode = this;
+    if (!ref) {
+      this.childNodes.push(child);
+      return child;
+    }
+    const idx = this.childNodes.indexOf(ref);
+    if (idx === -1) this.childNodes.push(child);
+    else this.childNodes.splice(idx, 0, child);
+    return child;
+  }
+
+  removeChild(child: MockNode): MockNode {
+    const idx = this.childNodes.indexOf(child);
+    if (idx !== -1) {
+      if (this.ownerDocument && child.contains(this.ownerDocument.activeElement)) {
+        this.ownerDocument.activeElement = this.ownerDocument.body;
+      }
+      this.childNodes.splice(idx, 1);
+      child.parentNode = null;
+    }
+    return child;
+  }
+
+  contains(other: MockNode | null): boolean {
+    let cur: MockNode | null = other;
+    while (cur) {
+      if (cur === this) return true;
+      cur = cur.parentNode;
+    }
+    return false;
+  }
+
+  addEventListener(type: string, fn: (ev: any) => void, capture = false) {
+    (this.listeners[type] ||= []).push({ fn, capture: Boolean(capture) });
+  }
+
+  removeEventListener(type: string, fn: (ev: any) => void, capture = false) {
+    if (!this.listeners[type]) return;
+    this.listeners[type] = this.listeners[type].filter(
+      (l) => l.fn !== fn || l.capture !== Boolean(capture)
+    );
+  }
+
+  dispatchEvent(ev: any): boolean {
+    ev.target = ev.target || this;
+    ev.preventDefault = ev.preventDefault || (() => { ev.defaultPrevented = true; });
+    ev.stopPropagation = ev.stopPropagation || (() => { ev.propagationStopped = true; });
+
+    const pathNodes: MockNode[] = [];
+    let cur: MockNode | null = this;
+    while (cur) {
+      pathNodes.unshift(cur);
+      cur = cur.parentNode;
+    }
+
+    for (const node of pathNodes) {
+      if (ev.propagationStopped) break;
+      ev.currentTarget = node;
+      const caps = (node.listeners[ev.type] || []).filter((l) => l.capture);
+      for (const l of caps) {
+        if (ev.propagationStopped) break;
+        l.fn(ev);
+      }
+    }
+
+    if (!ev.propagationStopped) {
+      const bubbleList = ev.bubbles ? [...pathNodes].reverse() : [this];
+      for (const node of bubbleList) {
+        if (ev.propagationStopped) break;
+        ev.currentTarget = node;
+        const bubs = (node.listeners[ev.type] || []).filter((l) => !l.capture);
+        for (const l of bubs) {
+          if (ev.propagationStopped) break;
+          l.fn(ev);
+        }
+      }
+    }
+    return !ev.defaultPrevented;
+  }
+}
+
+class MockTextNode extends MockNode {
+  data: string;
+  constructor(text: string, doc: MockDocument) {
+    super(3, doc);
+    this.data = text;
+  }
+  get textContent(): string {
+    return this.data;
+  }
+  set textContent(v: string) {
+    this.data = String(v ?? '');
+  }
+  get nodeValue(): string {
+    return this.data;
+  }
+  set nodeValue(v: string) {
+    this.data = String(v ?? '');
+  }
+}
+
+class MockElement extends MockNode {
+  tagName: string;
+  attributes: Record<string, string> = {};
+  style: Record<string, string> = {};
+  private _disabled = false;
+  private _inert = false;
+  private _hidden = false;
+
+  constructor(tagName: string, doc: MockDocument) {
+    super(1, doc);
+    this.tagName = tagName.toUpperCase();
+  }
+
+  get id(): string {
+    return this.attributes.id || '';
+  }
+  set id(v: string) {
+    this.attributes.id = v;
+  }
+
+  get disabled(): boolean {
+    return this._disabled || this.hasAttribute('disabled');
+  }
+  set disabled(v: boolean) {
+    this._disabled = Boolean(v);
+    if (this._disabled) this.attributes.disabled = '';
+    else delete this.attributes.disabled;
+  }
+
+  get inert(): boolean {
+    return this._inert || this.hasAttribute('inert');
+  }
+  set inert(v: boolean) {
+    this._inert = Boolean(v);
+    if (this._inert) this.attributes.inert = '';
+    else delete this.attributes.inert;
+  }
+
+  get hidden(): boolean {
+    return this._hidden || this.hasAttribute('hidden');
+  }
+  set hidden(v: boolean) {
+    this._hidden = Boolean(v);
+    if (this._hidden) this.attributes.hidden = '';
+    else delete this.attributes.hidden;
+  }
+
+  get tabIndex(): number {
+    if (this.hasAttribute('tabindex')) {
+      const parsed = Number(this.attributes.tabindex);
+      return Number.isFinite(parsed) ? parsed : 0;
+    }
+    if (
+      this.tagName === 'BUTTON' ||
+      this.tagName === 'INPUT' ||
+      this.tagName === 'SELECT' ||
+      this.tagName === 'TEXTAREA' ||
+      (this.tagName === 'A' && this.hasAttribute('href'))
+    ) {
+      return 0;
+    }
+    return -1;
+  }
+  set tabIndex(v: number) {
+    this.setAttribute('tabindex', String(v));
+  }
+
+  get className(): string {
+    return this.attributes.class || '';
+  }
+  set className(v: string) {
+    this.attributes.class = v;
+  }
+
+  get textContent(): string {
+    return this.childNodes.map((c: any) => c.textContent ?? '').join('');
+  }
+  set textContent(v: string) {
+    this.childNodes = v ? [new MockTextNode(v, this.ownerDocument)] : [];
+  }
+
+  hasAttribute(name: string): boolean {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name);
+  }
+
+  setAttribute(name: string, val: unknown) {
+    const strVal = String(val);
+    this.attributes[name] = strVal;
+    if (name === 'disabled') this._disabled = true;
+    if (name === 'inert') this._inert = true;
+    if (name === 'hidden') this._hidden = true;
+  }
+
+  getAttribute(name: string): string | null {
+    return Object.prototype.hasOwnProperty.call(this.attributes, name)
+      ? this.attributes[name]
+      : null;
+  }
+
+  removeAttribute(name: string) {
+    delete this.attributes[name];
+    if (name === 'disabled') this._disabled = false;
+    if (name === 'inert') this._inert = false;
+    if (name === 'hidden') this._hidden = false;
+  }
+
+  focus() {
+    if (!this.isConnected || this.disabled || this.inert || this.hidden) return;
+    if (this.ownerDocument.activeElement === this) return;
+    this.ownerDocument.activeElement = this;
+    this.dispatchEvent({ type: 'focusin', bubbles: true, cancelable: false, target: this });
+  }
+
+  blur() {
+    if (this.ownerDocument.activeElement === this) {
+      this.ownerDocument.activeElement = this.ownerDocument.body;
+    }
+  }
+
+  closest(selector: string): MockElement | null {
+    let cur: MockElement | null = this;
+    while (cur) {
+      if (matchesSimpleSelector(cur, selector)) return cur;
+      cur = cur.parentElement;
+    }
+    return null;
+  }
+
+  querySelectorAll(selector: string): MockElement[] {
+    const results: MockElement[] = [];
+    const parts = selector.split(',').map((s) => s.trim()).filter(Boolean);
+    const walk = (node: MockNode) => {
+      for (const child of node.children) {
+        if (parts.some((p) => matchesSimpleSelector(child, p))) {
+          results.push(child);
+        }
+        walk(child);
+      }
+    };
+    walk(this);
+    return results;
+  }
+
+  override dispatchEvent(ev: any): boolean {
+    // Native browser buttons ignore user click activations while disabled
+    if (ev.type === 'click' && this.disabled) {
+      return true;
+    }
+    return super.dispatchEvent(ev);
+  }
+}
+
+function matchesSimpleSelector(el: MockElement, sel: string): boolean {
+  const s = sel.trim();
+  if (!s) return false;
+  if (s === '[role="dialog"][aria-modal="true"]') {
+    return el.getAttribute('role') === 'dialog' && el.getAttribute('aria-modal') === 'true';
+  }
+  const hasNotDisabled = s.includes(':not([disabled])');
+  const hasNotInert = s.includes(':not([inert])');
+  const hasNotHidden = s.includes(':not([hidden])');
+  const hasNotAriaHidden = s.includes(':not([aria-hidden="true"])');
+  const hasNotNegTab = s.includes(':not([tabindex="-1"])');
+  if (hasNotDisabled && el.disabled) return false;
+  if (hasNotInert && (el.inert || el.hasAttribute('inert'))) return false;
+  if (hasNotHidden && (el.hidden || el.hasAttribute('hidden'))) return false;
+  if (hasNotAriaHidden && el.getAttribute('aria-hidden') === 'true') return false;
+  if (hasNotNegTab && el.getAttribute('tabindex') === '-1') return false;
+
+  const base = s.split(':')[0].trim();
+  if (base === 'a[href]') return el.tagName === 'A' && el.hasAttribute('href');
+  if (base === 'button') return el.tagName === 'BUTTON';
+  if (base === 'input') return el.tagName === 'INPUT';
+  if (base === 'select') return el.tagName === 'SELECT';
+  if (base === 'textarea') return el.tagName === 'TEXTAREA';
+  if (base === '[tabindex]') return el.hasAttribute('tabindex');
+  if (base === '[role="dialog"]') return el.getAttribute('role') === 'dialog';
+  if (base === '[aria-modal="true"]') return el.getAttribute('aria-modal') === 'true';
+  return false;
+}
+
+class MockDocument extends MockNode {
+  documentElement: MockElement;
+  body: MockElement;
+  head: MockElement;
+  activeElement: MockElement;
+  defaultView: any = null;
+
+  constructor() {
+    super(9, null as any);
+    this.ownerDocument = this;
+    this.documentElement = new MockElement('html', this);
+    this.head = new MockElement('head', this);
+    this.body = new MockElement('body', this);
+    this.appendChild(this.documentElement);
+    this.documentElement.appendChild(this.head);
+    this.documentElement.appendChild(this.body);
+    this.activeElement = this.body;
+  }
+
+  createElement(tag: string) {
+    return new MockElement(tag, this);
+  }
+  createElementNS(_ns: string, tag: string) {
+    return new MockElement(tag, this);
+  }
+  createTextNode(text: string) {
+    return new MockTextNode(text, this);
+  }
+  getElementById(id: string): MockElement | null {
+    return findElements(this.body, (el) => el.id === id)[0] || null;
+  }
+  querySelectorAll(selector: string): MockElement[] {
+    return this.body.querySelectorAll(selector);
+  }
+}
+
+function findElements(root: MockNode, pred: (el: MockElement) => boolean): MockElement[] {
+  const out: MockElement[] = [];
+  for (const child of root.children) {
+    if (pred(child)) out.push(child);
+    out.push(...findElements(child, pred));
+  }
+  return out;
+}
+
+interface FakeTimerEntry {
+  id: number;
+  fn: () => void;
+  delay: number;
+  active: boolean;
+}
+
+async function mountDom(
+  renderApp: () => React.ReactElement,
+  options: { strictMode?: boolean; fakeTimers?: boolean } = {}
+) {
+  const prevWindow = (globalThis as any).window;
+  const prevDocument = (globalThis as any).document;
+  const prevActEnv = (globalThis as any).IS_REACT_ACT_ENVIRONMENT;
+  const prevSetTimeout = globalThis.setTimeout;
+  const prevClearTimeout = globalThis.clearTimeout;
+
+  let nextTimerId = 1;
+  const timers = new Map<number, FakeTimerEntry>();
+  let clearedCount = 0;
+
+  if (options.fakeTimers) {
+    (globalThis as any).setTimeout = (fn: () => void, delay = 0) => {
+      const id = nextTimerId++;
+      timers.set(id, { id, fn, delay, active: true });
+      return id as unknown as ReturnType<typeof setTimeout>;
+    };
+    (globalThis as any).clearTimeout = (rawId: unknown) => {
+      const id = Number(rawId);
+      const entry = timers.get(id);
+      if (entry && entry.active) {
+        entry.active = false;
+        clearedCount += 1;
+      }
+      timers.delete(id);
+    };
+  }
+
+  const doc = new MockDocument();
+  const rootEl = doc.createElement('div');
+  doc.body.appendChild(rootEl);
+
+  const win: any = {
+    document: doc,
+    HTMLIFrameElement: class {},
+    scrollTo: () => {},
+    getComputedStyle(this: any, el: MockElement) {
+      if (this !== win) {
+        throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': Illegal invocation");
+      }
+      return {
+        display: el.style?.display ?? 'block',
+        visibility: el.style?.visibility ?? 'visible',
+      };
+    },
+    getSelection: () => ({
+      anchorNode: null,
+      anchorOffset: 0,
+      focusNode: null,
+      focusOffset: 0,
+      rangeCount: 0,
+      removeAllRanges: () => {},
+    }),
+    location: { href: 'https://merch.sanelowmusiclabel.co.za/' },
+    addEventListener: () => {},
+    removeEventListener: () => {},
+  };
+  doc.defaultView = win;
+
+  (globalThis as any).window = win;
+  (globalThis as any).document = doc;
+  (globalThis as any).IS_REACT_ACT_ENVIRONMENT = true;
+
+  const { createRoot } = await import('react-dom/client');
+  const root = createRoot(rootEl as unknown as Element);
+  const wrap = (node: React.ReactElement) =>
+    options.strictMode ? React.createElement(React.StrictMode, null, node) : node;
+
+  await React.act(async () => {
+    root.render(wrap(renderApp()));
+  });
+
+  const getById = (id: string) => findElements(doc.body, (el) => el.id === id)[0] || null;
+  const getButtonsByText = (text: string) =>
+    findElements(doc.body, (el) => el.tagName === 'BUTTON' && el.textContent.includes(text));
+  const getByRole = (role: string) =>
+    findElements(doc.body, (el) => el.getAttribute('role') === role);
+
+  const click = async (el: MockElement) => {
+    el.focus();
+    await React.act(async () => {
+      el.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+    });
+  };
+
+  const pressKey = async (key: string, target?: MockElement) => {
+    const dispatchTarget = target || doc.activeElement || doc.body;
+    await React.act(async () => {
+      dispatchTarget.dispatchEvent({
+        type: 'keydown',
+        key,
+        bubbles: true,
+        cancelable: true,
+      });
+    });
+  };
+
+  const runConfirmationTimers = async () => {
+    const pending = Array.from(timers.values()).filter((t) => t.active && t.delay >= 1500);
+    await React.act(async () => {
+      for (const entry of pending) {
+        if (!entry.active) continue;
+        entry.active = false;
+        timers.delete(entry.id);
+        entry.fn();
+      }
+    });
+  };
+
+  const getActiveConfirmationTimerCount = () =>
+    Array.from(timers.values()).filter((t) => t.active && t.delay >= 1500).length;
+
+  let unmounted = false;
+  const unmount = async () => {
+    if (unmounted) return;
+    unmounted = true;
+    await React.act(async () => {
+      root.unmount();
+    });
+  };
+
+  const cleanup = async () => {
+    await unmount();
+    if (options.fakeTimers) {
+      globalThis.setTimeout = prevSetTimeout;
+      globalThis.clearTimeout = prevClearTimeout;
+    }
+    (globalThis as any).window = prevWindow;
+    (globalThis as any).document = prevDocument;
+    (globalThis as any).IS_REACT_ACT_ENVIRONMENT = prevActEnv;
+  };
+
+  return {
+    doc,
+    rootEl,
+    getById,
+    getButtonsByText,
+    getByRole,
+    click,
+    pressKey,
+    runConfirmationTimers,
+    getActiveConfirmationTimerCount,
+    getClearedTimerCount: () => clearedCount,
+    unmount,
+    cleanup,
+    rerender: async () => {
+      await React.act(async () => {
+        root.render(wrap(renderApp()));
+      });
+    },
+  };
+}
+
+describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () => {
+  it('1. isConfirmedAddToCartResult and StoreCartCheckoutCoordinator contract distinguish confirmed, failed, rejected, and unconfirmed outcomes', async () => {
+    assert.equal(isConfirmedAddToCartResult(undefined), false);
+    assert.equal(isConfirmedAddToCartResult(null), false);
+    assert.equal(isConfirmedAddToCartResult(false), false);
+    assert.equal(isConfirmedAddToCartResult({}), false);
+    assert.equal(isConfirmedAddToCartResult({ success: false }), false);
+    assert.equal(isConfirmedAddToCartResult({ ok: false }), false);
+    assert.equal(isConfirmedAddToCartResult({ id: '', lines: [] }), false);
+    assert.equal(isConfirmedAddToCartResult({ id: 'gid://shopify/Cart/1' }), false);
+
+    assert.equal(isConfirmedAddToCartResult(true), true);
+    assert.equal(isConfirmedAddToCartResult({ success: true }), true);
+    assert.equal(isConfirmedAddToCartResult({ ok: true }), true);
+    assert.equal(isConfirmedAddToCartResult(makeCart()), true);
+
+    // Coordinator -> handleAddToCart contract equivalence
+    const initialCart = makeCart();
+    const updatedCart = makeCart({ totalQuantity: 2 });
+
+    const toOutcome = (cart: ShopifyCart | null): AddToCartResult =>
+      cart && typeof cart.id === 'string' && cart.id.trim().length > 0 && Array.isArray(cart.lines)
+        ? { success: true, cart }
+        : { success: false };
+
+    // A: Success returns confirmed cart -> { success: true }, coordinator tracks isAddPending exclusively for addToCart without blocking unrelated ops
+    {
+      const deferredAdd = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      let updateLineCalls = 0;
+      const notifications: string[] = [];
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => updatedCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => deferredAdd.promise,
+        updateLine: async () => {
+          updateLineCalls += 1;
+          return { cart: updatedCart };
+        },
+        removeLine: async () => ({ cart: updatedCart }),
+        applyDiscount: async () => ({ cart: updatedCart }),
+        onNotify: (msg) => notifications.push(msg),
+        initialCart,
+      });
+
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(coord.isAddPending(), false);
+
+      const addPromise = coord.addToCart({
+        productTitle: 'Hoodie',
+        variantId: 'var-1',
+        variantTitle: 'M',
+        quantity: 1,
+      });
+      assert.equal(coord.getState().isAddPending, true);
+      assert.equal(coord.isAddPending(), true);
+
+      // Unrelated cart operations are NOT globally blocked while addToCart is pending
+      const qtyResult = await coord.updateQuantity('gid://shopify/CartLine/line-1', 2);
+      assert.equal(updateLineCalls, 1);
+      assert.ok(qtyResult);
+      assert.equal(coord.getState().isAddPending, true);
+
+      deferredAdd.resolve({ cart: updatedCart, userErrors: [] });
+      const cart = await addPromise;
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(coord.isAddPending(), false);
+      assert.equal(isConfirmedAddToCartResult(toOutcome(cart)), true);
+      assert.ok(notifications.some((m) => m.includes('Added 1x "Hoodie"')));
+    }
+
+    // B: userErrors -> null -> { success: false }, raw userErrors never leak through coordinator global toast
+    {
+      const notifications: string[] = [];
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => ({
+          cart: initialCart,
+          userErrors: [
+            {
+              message:
+                'Merchandise gid://shopify/ProductVariant/secret-999 unavailable at https://sx71id-uy.myshopify.com/token=shpat_secret',
+            },
+          ],
+        }),
+        updateLine: async () => ({ cart: initialCart }),
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        onNotify: (msg) => notifications.push(msg),
+        initialCart,
+      });
+      const cart = await coord.addToCart({
+        productTitle: 'Hoodie',
+        variantId: 'var-1',
+        variantTitle: 'M',
+        quantity: 1,
+      });
+      assert.equal(cart, null);
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(isConfirmedAddToCartResult(toOutcome(cart)), false);
+      assert.deepEqual(notifications, [ADD_TO_BAG_ERROR_MESSAGE]);
+      assert.equal(notifications.join(' ').includes('gid://'), false);
+      assert.equal(notifications.join(' ').includes('shpat_'), false);
+      assert.equal(notifications.join(' ').includes('https://'), false);
+    }
+
+    // C: Rejected addLines -> caught to null -> { success: false } & releases isAddPending
+    {
+      const notifications: string[] = [];
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => {
+          throw new Error('500 gid://shopify/ProductVariant/secret');
+        },
+        updateLine: async () => ({ cart: initialCart }),
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        onNotify: (msg) => notifications.push(msg),
+        initialCart,
+      });
+      const cart = await coord.addToCart({
+        productTitle: 'Hoodie',
+        variantId: 'var-1',
+        variantTitle: 'M',
+        quantity: 1,
+      });
+      assert.equal(cart, null);
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(isConfirmedAddToCartResult(toOutcome(cart)), false);
+      assert.deepEqual(notifications, [ADD_TO_BAG_ERROR_MESSAGE]);
+      assert.equal(notifications.join(' ').includes('gid://'), false);
+    }
+
+    // D: Uninitialized cart where getOrCreateCart returns null -> null -> { success: false }
+    {
+      const notifications: string[] = [];
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => null,
+        getOrCreateCart: async () => null,
+        addLines: async () => ({ cart: null }),
+        updateLine: async () => ({ cart: null }),
+        removeLine: async () => ({ cart: null }),
+        applyDiscount: async () => ({ cart: null }),
+        onNotify: (msg) => notifications.push(msg),
+        initialCart: null,
+      });
+      const cart = await coord.addToCart({
+        productTitle: 'Hoodie',
+        variantId: 'var-1',
+        variantTitle: 'M',
+        quantity: 1,
+      });
+      assert.equal(cart, null);
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(isConfirmedAddToCartResult(toOutcome(cart)), false);
+      assert.deepEqual(notifications, [ADD_TO_BAG_ERROR_MESSAGE]);
+    }
+
+    // E: Non-add mutations (loadCart, updateQuantity, removeItem, applyDiscount, revalidateForCheckout) do NOT set isAddPending
+    {
+      const deferredUpdate = createDeferred<{ cart: ShopifyCart | null }>();
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => ({ cart: initialCart }),
+        updateLine: async () => deferredUpdate.promise,
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        initialCart,
+      });
+      const pendingUpdate = coord.updateQuantity('gid://shopify/CartLine/line-1', 3);
+      assert.equal(coord.getState().isLoading, true);
+      assert.equal(coord.getState().isAddPending, false);
+      assert.equal(coord.isAddPending(), false);
+      deferredUpdate.resolve({ cart: updatedCart });
+      await pendingUpdate;
+      assert.equal(coord.getState().isAddPending, false);
+    }
+
+    // Verify App.tsx returns explicit outcome from handleAddToCart without void masking and wires isAddToCartPending
+    const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
+    assert.ok(appSource.includes('Promise<AddToCartResult>'));
+    assert.ok(appSource.includes('return { success: true, cart }'));
+    assert.ok(appSource.includes('return { success: false }'));
+    assert.ok(appSource.includes('isAddToCartPending={cartState.isAddPending}'));
+  });
+
+  it('2. ProductModal & ProductPage show "Adding…" while pending, block rapid/keyboard duplicate activation, and show "Added to Bag" only on confirmed resolution', async () => {
+    const product = makeProduct();
+
+    for (const surface of ['modal', 'page'] as const) {
+      const deferred = createDeferred<AddToCartResult>();
+      let calls = 0;
+
+      const dom = await mountDom(
+        () =>
+          surface === 'modal'
+            ? React.createElement(ProductModal, {
+                product,
+                currency: 'USD',
+                isWishlisted: false,
+                onToggleWishlist: () => {},
+                onAddToCart: () => {
+                  calls += 1;
+                  return deferred.promise;
+                },
+                onClose: () => {},
+              })
+            : React.createElement(ProductPage, {
+                product,
+                currency: 'USD',
+                isWishlisted: false,
+                onToggleWishlist: () => {},
+                onAddToCart: () => {
+                  calls += 1;
+                  return deferred.promise;
+                },
+                onBackToCatalogue: () => {},
+              }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const btnId =
+          surface === 'modal' ? 'modal-add-to-cart-btn' : 'product-page-add-to-cart-btn';
+        const btn = dom.getById(btnId)!;
+        assert.ok(btn);
+
+        // Rapid synchronous multiple clicks + keyboard-style Enter/Space click attempts in one act
+        await React.act(async () => {
+          btn.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+          btn.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+          btn.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true, cancelable: true });
+        });
+
+        assert.equal(calls, 1, `${surface}: rapid synchronous activation must trigger only 1 request`);
+        assert.equal(btn.disabled, true, `${surface}: button must be disabled while pending`);
+        assert.equal(btn.getAttribute('aria-busy'), 'true');
+        assert.ok(btn.textContent.includes('Adding…'), `${surface}: must show "Adding…" while pending`);
+        assert.equal(btn.textContent.includes('Added to Bag'), false, `${surface}: must NOT prematurely show Added to Bag`);
+
+        // Clicking again while disabled / pending must NOT re-invoke onAddToCart
+        await dom.click(btn);
+        assert.equal(calls, 1, `${surface}: subsequent click while disabled must be ignored`);
+
+        // Resolve with confirmed cart outcome
+        await React.act(async () => {
+          deferred.resolve({ success: true, cart: makeCart() });
+          await deferred.promise;
+        });
+
+        assert.equal(btn.disabled, false);
+        assert.equal(btn.getAttribute('aria-busy'), null);
+        assert.ok(btn.textContent.includes('Added to Bag'), `${surface}: must show Added to Bag after confirmed resolution`);
+        assert.equal(dom.getByRole('alert').length, 0);
+        assert.equal(dom.getActiveConfirmationTimerCount(), 1);
+
+        // Confirmation timer resets back to normal Add to Bag label
+        await dom.runConfirmationTimers();
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.ok(btn.textContent.includes('Add to Bag'));
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+
+  it('3. Explicit failure, rejection, and unconfirmed results clear pending state, show sanitized accessible inline error, never show success, and allow deliberate retry', async () => {
+    const product = makeProduct();
+
+    const failureModes: Array<{
+      label: string;
+      invoke: () => AddToCartResult | Promise<AddToCartResult>;
+    }> = [
+      { label: 'explicit { success: false }', invoke: async () => ({ success: false }) },
+      { label: 'explicit null', invoke: async () => null },
+      { label: 'explicit false', invoke: async () => false },
+      { label: 'unconfirmed undefined (void)', invoke: async () => undefined },
+      { label: 'unconfirmed empty object', invoke: async () => ({} as AddToCartResult) },
+      {
+        label: 'rejected raw error with secrets/URLs/IDs',
+        invoke: async () => {
+          throw new Error(
+            '{"errors":[{"id":"gid://shopify/ProductVariant/999"}]} token=shpat_secret_abc https://sx71id-uy.myshopify.com/cart/c/secret-url'
+          );
+        },
+      },
+    ];
+
+    for (const surface of ['modal', 'page'] as const) {
+      for (const mode of failureModes) {
+        let shouldSucceed = false;
+        let calls = 0;
+
+        const dom = await mountDom(
+          () =>
+            surface === 'modal'
+              ? React.createElement(ProductModal, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => {
+                    calls += 1;
+                    if (!shouldSucceed) return mode.invoke();
+                    return Promise.resolve({ success: true, cart: makeCart() });
+                  },
+                  onClose: () => {},
+                })
+              : React.createElement(ProductPage, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => {
+                    calls += 1;
+                    if (!shouldSucceed) return mode.invoke();
+                    return Promise.resolve({ success: true, cart: makeCart() });
+                  },
+                  onBackToCatalogue: () => {},
+                }),
+          { fakeTimers: true }
+        );
+
+        try {
+          const btnId =
+            surface === 'modal' ? 'modal-add-to-cart-btn' : 'product-page-add-to-cart-btn';
+          const btn = dom.getById(btnId)!;
+
+          await dom.click(btn);
+          assert.equal(calls, 1, `${surface} (${mode.label}): must not auto-retry failed request`);
+          assert.equal(btn.disabled, false, `${surface} (${mode.label}): pending must clear on failure`);
+          assert.equal(btn.textContent.includes('Added to Bag'), false);
+          assert.equal(btn.textContent.includes('Adding…'), false);
+          assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+
+          const alerts = dom.getByRole('alert');
+          assert.equal(alerts.length, 1, `${surface} (${mode.label}): inline accessible error must render`);
+          const alertEl = alerts[0];
+          assert.equal(alertEl.textContent, ADD_TO_BAG_ERROR_MESSAGE);
+          assert.equal(alertEl.getAttribute('aria-live'), 'assertive');
+          assert.equal(btn.getAttribute('aria-describedby'), alertEl.id);
+
+          // Confirm zero leakage of raw payloads, identifiers, credentials, or URLs
+          assert.equal(alertEl.textContent.includes('gid://'), false);
+          assert.equal(alertEl.textContent.includes('shpat_'), false);
+          assert.equal(alertEl.textContent.includes('https://'), false);
+          assert.equal(alertEl.textContent.includes('{'), false);
+
+          // Deliberate retry succeeds cleanly and clears inline error
+          shouldSucceed = true;
+          await dom.click(btn);
+          assert.equal(calls, 2);
+          assert.ok(btn.textContent.includes('Added to Bag'));
+          assert.equal(dom.getByRole('alert').length, 0);
+        } finally {
+          await dom.cleanup();
+        }
+      }
+    }
+  });
+
+  it('4. Changing variant or quantity (and switching back) while pending preserves the in-flight lock without confirming stale feedback on resolution', async () => {
+    const product = makeProduct();
+
+    for (const surface of ['modal', 'page'] as const) {
+      // Subcase A: Change variant M -> XL/Crimson while pending, attempt add, switch back to M, attempt add, then resolve
+      {
+        const deferredM = createDeferred<AddToCartResult>();
+        const captured: Array<{ variantId: string; quantity: number }> = [];
+
+        const dom = await mountDom(
+          () =>
+            surface === 'modal'
+              ? React.createElement(ProductModal, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: (_p, variant, qty) => {
+                    captured.push({ variantId: variant.id, quantity: qty });
+                    return deferredM.promise;
+                  },
+                  onClose: () => {},
+                })
+              : React.createElement(ProductPage, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: (_p, variant, qty) => {
+                    captured.push({ variantId: variant.id, quantity: qty });
+                    return deferredM.promise;
+                  },
+                  onBackToCatalogue: () => {},
+                }),
+          { fakeTimers: true }
+        );
+
+        try {
+          const btnId =
+            surface === 'modal' ? 'modal-add-to-cart-btn' : 'product-page-add-to-cart-btn';
+          const btn = dom.getById(btnId)!;
+
+          await dom.click(btn);
+          assert.equal(captured.length, 1);
+          assert.deepEqual(captured[0], {
+            variantId: 'gid://shopify/ProductVariant/var-m-black',
+            quantity: 1,
+          });
+          assert.equal(btn.disabled, true);
+          assert.equal(btn.getAttribute('aria-busy'), 'true');
+          assert.ok(btn.textContent.includes('Adding…'));
+
+          // Switch selection to XL / Crimson while request 1 is still unresolved
+          await dom.click(dom.getButtonsByText('XL')[0]);
+          const crimsonBtn = findElements(
+            dom.doc.body,
+            (el) => el.getAttribute('aria-label') === 'Select colour Crimson'
+          )[0];
+          await dom.click(crimsonBtn);
+
+          // Pending lock must remain active; changing selection must NOT re-enable Add
+          assert.equal(btn.disabled, true, `${surface}: switching variant must not clear in-flight guard`);
+          assert.equal(btn.getAttribute('aria-busy'), 'true');
+          assert.ok(btn.textContent.includes('Adding…'));
+          assert.equal(btn.textContent.includes('Added to Bag'), false);
+
+          // Attempt duplicate activation on XL / Crimson -> blocked
+          await dom.click(btn);
+          await dom.pressKey('Enter', btn);
+          assert.equal(captured.length, 1);
+
+          // Switch BACK to M / Obsidian Black while request 1 is STILL unresolved
+          await dom.click(dom.getButtonsByText('M')[0]);
+          const obsidianBtn = findElements(
+            dom.doc.body,
+            (el) => el.getAttribute('aria-label') === 'Select colour Obsidian Black'
+          )[0];
+          await dom.click(obsidianBtn);
+
+          assert.equal(btn.disabled, true, `${surface}: switching back must preserve pending lock`);
+          assert.ok(btn.textContent.includes('Adding…'));
+          await dom.click(btn);
+          assert.equal(captured.length, 1, `${surface}: switch-back click before resolution must still be blocked`);
+
+          // Resolve earlier M/Obsidian Black request late with success -> releases lock, must NOT show Added to Bag
+          await React.act(async () => {
+            deferredM.resolve({ success: true, cart: makeCart() });
+            await deferredM.promise;
+          });
+
+          assert.equal(btn.disabled, false);
+          assert.equal(btn.getAttribute('aria-busy'), null);
+          assert.equal(btn.textContent.includes('Added to Bag'), false);
+          assert.ok(btn.textContent.includes('Add to Bag'));
+          assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+        } finally {
+          await dom.cleanup();
+        }
+      }
+
+      // Subcase B: Stay on changed variant XL/Crimson until resolution -> lock releases showing XL price, no Added to Bag
+      {
+        const deferredM = createDeferred<AddToCartResult>();
+        const dom = await mountDom(
+          () =>
+            surface === 'modal'
+              ? React.createElement(ProductModal, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => deferredM.promise,
+                  onClose: () => {},
+                })
+              : React.createElement(ProductPage, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => deferredM.promise,
+                  onBackToCatalogue: () => {},
+                }),
+          { fakeTimers: true }
+        );
+
+        try {
+          const btnId =
+            surface === 'modal' ? 'modal-add-to-cart-btn' : 'product-page-add-to-cart-btn';
+          const btn = dom.getById(btnId)!;
+          await dom.click(btn);
+
+          await dom.click(dom.getButtonsByText('XL')[0]);
+          const crimsonBtn = findElements(
+            dom.doc.body,
+            (el) => el.getAttribute('aria-label') === 'Select colour Crimson'
+          )[0];
+          await dom.click(crimsonBtn);
+
+          assert.equal(btn.disabled, true);
+          assert.ok(btn.textContent.includes('Adding…'));
+
+          await React.act(async () => {
+            deferredM.resolve({ success: true, cart: makeCart() });
+            await deferredM.promise;
+          });
+
+          assert.equal(btn.disabled, false);
+          assert.equal(btn.textContent.includes('Added to Bag'), false);
+          assert.ok(btn.textContent.includes('$95.00'));
+          assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+        } finally {
+          await dom.cleanup();
+        }
+      }
+
+      // Subcase C: Change quantity 1 -> 2 -> 1 while pending -> only 1 submission, releases lock without confirming
+      {
+        const deferredQty1 = createDeferred<AddToCartResult>();
+        let qtyCalls = 0;
+        const dom = await mountDom(
+          () =>
+            surface === 'modal'
+              ? React.createElement(ProductModal, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => {
+                    qtyCalls += 1;
+                    return deferredQty1.promise;
+                  },
+                  onClose: () => {},
+                })
+              : React.createElement(ProductPage, {
+                  product,
+                  currency: 'USD',
+                  isWishlisted: false,
+                  onToggleWishlist: () => {},
+                  onAddToCart: () => {
+                    qtyCalls += 1;
+                    return deferredQty1.promise;
+                  },
+                  onBackToCatalogue: () => {},
+                }),
+          { fakeTimers: true }
+        );
+
+        try {
+          const btnId =
+            surface === 'modal' ? 'modal-add-to-cart-btn' : 'product-page-add-to-cart-btn';
+          const btn = dom.getById(btnId)!;
+          await dom.click(btn);
+          assert.equal(qtyCalls, 1);
+          assert.equal(btn.disabled, true);
+          assert.ok(btn.textContent.includes('Adding…'));
+
+          const plusBtn = dom.getButtonsByText('+')[0];
+          const minusBtn = dom.getButtonsByText('-')[0];
+          await dom.click(plusBtn);
+          assert.equal(btn.disabled, true, `${surface}: quantity change must not re-enable Add`);
+          assert.ok(btn.textContent.includes('Adding…'));
+          await dom.click(btn);
+          assert.equal(qtyCalls, 1);
+
+          // Switch back to Qty 1 while still pending
+          await dom.click(minusBtn);
+          assert.equal(btn.disabled, true);
+          assert.ok(btn.textContent.includes('Adding…'));
+          await dom.click(btn);
+          assert.equal(qtyCalls, 1);
+
+          await React.act(async () => {
+            deferredQty1.resolve({ success: true, cart: makeCart() });
+            await deferredQty1.promise;
+          });
+
+          assert.equal(btn.disabled, false);
+          assert.equal(btn.textContent.includes('Added to Bag'), false);
+          assert.ok(btn.textContent.includes('$85.00'));
+          assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+        } finally {
+          await dom.cleanup();
+        }
+      }
+    }
+  });
+
+  it('5. Coordinator-backed pending ownership persists across modal close/reopen, product change, and surface transitions without confirming stale results or leaking timers', async () => {
+    const prodA = makeProduct();
+    const prodB = makeSecondProduct();
+
+    // A: ProductModal closes (Escape) before completion and reopens on SAME product -> stays pending, blocks duplicate submit, releases without confirming
+    {
+      const deferred = createDeferred<AddToCartResult>();
+      let calls = 0;
+
+      function ModalHost() {
+        const [selected, setSelected] = React.useState<Product | null>(null);
+        return React.createElement(
+          React.Fragment,
+          null,
+          React.createElement(
+            'button',
+            { id: 'open-prod-btn', type: 'button', onClick: () => setSelected(prodA) },
+            'Open'
+          ),
+          React.createElement(ProductModal, {
+            product: selected,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onAddToCart: () => {
+              calls += 1;
+              return deferred.promise;
+            },
+            onClose: () => setSelected(null),
+          })
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(ModalHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const opener = dom.getById('open-prod-btn')!;
+        await dom.click(opener);
+        await dom.click(dom.getById('modal-add-to-cart-btn')!);
+        assert.equal(calls, 1);
+        assert.ok(dom.getById('modal-add-to-cart-btn')!.textContent.includes('Adding…'));
+
+        // Close modal via Escape while request is pending (preserves modal accessibility)
+        await dom.pressKey('Escape');
+        assert.equal(dom.getById('product-modal-container'), null);
+        assert.ok(dom.doc.activeElement === opener);
+
+        // Reopen with the SAME product before first request resolves -> must STILL show pending lock
+        await dom.click(opener);
+        const reopenedBtn = dom.getById('modal-add-to-cart-btn')!;
+        assert.equal(reopenedBtn.disabled, true);
+        assert.equal(reopenedBtn.getAttribute('aria-busy'), 'true');
+        assert.ok(reopenedBtn.textContent.includes('Adding…'));
+
+        // Attempting to add again on reopened modal is blocked
+        await dom.click(reopenedBtn);
+        assert.equal(calls, 1);
+
+        // Earlier attempt resolves -> releases pending lock without confirming Added to Bag or starting a timer
+        await React.act(async () => {
+          deferred.resolve({ success: true, cart: makeCart() });
+          await deferred.promise;
+        });
+
+        assert.equal(reopenedBtn.disabled, false);
+        assert.equal(reopenedBtn.getAttribute('aria-busy'), null);
+        assert.equal(reopenedBtn.textContent.includes('Added to Bag'), false);
+        assert.ok(reopenedBtn.textContent.includes('Add to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // B: Coordinator-backed tracking across ProductPage product switch, unmount->ProductModal, and unrelated cart ops
+    {
+      const initialCart = makeCart();
+      const updatedCart = makeCart({ totalQuantity: 2 });
+      const deferredAddLines = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      const secondAddCart = makeCart({ totalQuantity: 3 });
+      let addLinesCalls = 0;
+      let updateLineCalls = 0;
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => {
+          addLinesCalls += 1;
+          if (addLinesCalls === 1) {
+            return deferredAddLines.promise;
+          }
+          return { cart: secondAddCart, userErrors: [] };
+        },
+        updateLine: async () => {
+          updateLineCalls += 1;
+          return { cart: updatedCart };
+        },
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        initialCart,
+      });
+
+      let setCurrentProd!: (p: Product | null) => void;
+      let setModalProd!: (p: Product | null) => void;
+
+      function CoordinatorHost() {
+        const [cartState, setCartState] = React.useState(() => coord.getState());
+        const [pageProduct, setPageProduct] = React.useState<Product | null>(prodA);
+        const [modalProduct, setModalProduct] = React.useState<Product | null>(null);
+        setCurrentProd = setPageProduct;
+        setModalProd = setModalProduct;
+
+        React.useEffect(() => coord.subscribe(setCartState), []);
+
+        const handleAdd = async (
+          prod: Product,
+          variant: ShopifyVariant,
+          quantity: number
+        ): Promise<AddToCartResult> => {
+          const cart = await coord.addToCart({
+            productTitle: prod.title,
+            variantId: variant.id,
+            variantTitle: variant.title,
+            quantity,
+          });
+          return cart ? { success: true, cart } : { success: false };
+        };
+
+        return React.createElement(
+          React.Fragment,
+          null,
+          pageProduct
+            ? React.createElement(ProductPage, {
+                product: pageProduct,
+                currency: 'USD',
+                isWishlisted: false,
+                onToggleWishlist: () => {},
+                onAddToCart: handleAdd,
+                isAddToCartPending: cartState.isAddPending,
+                onBackToCatalogue: () => {},
+              })
+            : null,
+          React.createElement(ProductModal, {
+            product: modalProduct,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onAddToCart: handleAdd,
+            isAddToCartPending: cartState.isAddPending,
+            onClose: () => setModalProduct(null),
+          })
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(CoordinatorHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const btnA = dom.getById('product-page-add-to-cart-btn')!;
+        await dom.click(btnA);
+        assert.equal(addLinesCalls, 1);
+        assert.equal(coord.isAddPending(), true);
+        assert.equal(btnA.disabled, true);
+        assert.ok(btnA.textContent.includes('Adding…'));
+
+        // Switch to prodB on ProductPage while addLines 1 is unresolved
+        await React.act(async () => {
+          setCurrentProd(prodB);
+        });
+
+        const btnB = dom.getById('product-page-add-to-cart-btn')!;
+        assert.equal(btnB.disabled, true, 'Coordinator pending lock must keep Add disabled across product changes');
+        assert.ok(btnB.textContent.includes('Adding…'));
+        await dom.click(btnB);
+        assert.equal(addLinesCalls, 1);
+
+        // Unrelated coordinator mutation still runs while addToCart is pending
+        await React.act(async () => {
+          await coord.updateQuantity('gid://shopify/CartLine/line-1', 2);
+        });
+        assert.equal(updateLineCalls, 1);
+        assert.equal(coord.isAddPending(), true);
+
+        // Unmount ProductPage and mount ProductModal while addLines 1 is STILL unresolved
+        await React.act(async () => {
+          setCurrentProd(null);
+          setModalProd(prodB);
+        });
+
+        const modalBtn = dom.getById('modal-add-to-cart-btn')!;
+        assert.equal(modalBtn.disabled, true, 'Coordinator pending lock must protect newly mounted ProductModal');
+        assert.ok(modalBtn.textContent.includes('Adding…'));
+        await dom.click(modalBtn);
+        assert.equal(addLinesCalls, 1);
+
+        // Resolve original addLines -> lock releases cleanly without confirming Added to Bag on ProductModal
+        await React.act(async () => {
+          deferredAddLines.resolve({ cart: updatedCart, userErrors: [] });
+          await deferredAddLines.promise;
+        });
+
+        assert.equal(coord.isAddPending(), false);
+        assert.equal(modalBtn.disabled, false);
+        assert.equal(modalBtn.textContent.includes('Added to Bag'), false);
+        assert.ok(modalBtn.textContent.includes('Add to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+
+        // Now switch back to ProductPage with prodB and perform a fresh confirmed addition + unmount timer cleanup
+        await React.act(async () => {
+          setModalProd(null);
+          setCurrentProd(prodB);
+        });
+        const freshBtnB = dom.getById('product-page-add-to-cart-btn')!;
+        await dom.click(freshBtnB);
+        assert.equal(addLinesCalls, 2);
+        assert.ok(freshBtnB.textContent.includes('Added to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 1);
+
+        await dom.unmount();
+        assert.equal(
+          dom.getActiveConfirmationTimerCount(),
+          0,
+          'Unmounting ProductPage must clear active confirmation timer'
+        );
+        assert.ok(dom.getClearedTimerCount() >= 1);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // C: ProductPage unmounted while request is still pending ignores late resolution with zero timers
+    {
+      const deferred = createDeferred<AddToCartResult>();
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductPage, {
+            product: prodA,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onAddToCart: () => deferred.promise,
+            onBackToCatalogue: () => {},
+          }),
+        { fakeTimers: true }
+      );
+
+      try {
+        await dom.click(dom.getById('product-page-add-to-cart-btn')!);
+        await dom.unmount();
+
+        await React.act(async () => {
+          deferred.resolve({ success: true, cart: makeCart() });
+          await deferred.promise;
+        });
+
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+});
