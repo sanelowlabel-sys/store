@@ -34,6 +34,7 @@ import {
   isElementHiddenOrInert,
   isModalTopmost,
   isUsableFocusRestoreTarget,
+  type FallbackFocusTarget,
 } from '../lib/overlay-restrictions';
 
 interface MoneyValue {
@@ -130,6 +131,7 @@ interface CartDrawerProps {
   onApplyDiscount: (code: string) => Promise<{ success: boolean; message?: string }>;
   onBrowseProducts: () => void;
   onRevalidateCart?: (refreshToken?: number) => Promise<ShopifyCart | null>;
+  fallbackFocusTarget?: FallbackFocusTarget;
 }
 
 export const CartDrawer: React.FC<CartDrawerProps> = ({
@@ -145,6 +147,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   onApplyDiscount,
   onBrowseProducts,
   onRevalidateCart,
+  fallbackFocusTarget,
 }) => {
   const [promoInput, setPromoInput] = useState('');
   const [promoError, setPromoError] = useState('');
@@ -168,6 +171,10 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const drawerRef = useRef<HTMLDivElement | null>(null);
   const closeButtonRef = useRef<HTMLButtonElement | null>(null);
   const previousFocusRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusTargetRef = useRef<FallbackFocusTarget | undefined>(fallbackFocusTarget);
+  if (isOpen) {
+    fallbackFocusTargetRef.current = fallbackFocusTarget;
+  }
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
 
@@ -217,6 +224,12 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
       !drawerEl.contains(activeBeforeOpen)
     ) {
       previousFocusRef.current = activeBeforeOpen;
+    } else if (
+      !activeBeforeOpen ||
+      activeBeforeOpen === document.body ||
+      activeBeforeOpen === document.documentElement
+    ) {
+      previousFocusRef.current = null;
     }
 
     const initialStack = getActiveModalStack();
@@ -344,6 +357,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
       const opener = previousFocusRef.current;
       previousFocusRef.current = null;
+      const fallbackResolver = fallbackFocusTargetRef.current;
 
       if (hasHigherActiveModal(drawerEl, existingUnderlyingModals)) {
         return;
@@ -362,6 +376,17 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
           getTabbableElements(topRemainingModal)[0] ||
           (topRemainingModal.tabIndex >= 0 ? topRemainingModal : null);
         nextFocusTarget?.focus();
+        return;
+      }
+
+      const rawFallback =
+        typeof fallbackResolver === 'function' ? fallbackResolver() : fallbackResolver;
+      const candidates = Array.isArray(rawFallback) ? rawFallback : [rawFallback];
+      for (const candidate of candidates) {
+        if (candidate && isUsableFocusRestoreTarget(candidate, drawerEl)) {
+          candidate.focus();
+          return;
+        }
       }
     };
   }, [isOpen, handleCloseDrawer]);

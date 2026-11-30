@@ -43,6 +43,7 @@ interface ProductModalProps {
     quantity: number
   ) => AddToCartResult | Promise<AddToCartResult>;
   isAddToCartPending?: boolean;
+  onViewBag?: () => void;
   onClose: () => void;
   fallbackFocusTarget?: FallbackFocusTarget;
 }
@@ -54,6 +55,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   onToggleWishlist,
   onAddToCart,
   isAddToCartPending = false,
+  onViewBag,
   onClose,
   fallbackFocusTarget,
 }) => {
@@ -803,6 +805,18 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                     <Heart className={`w-5 h-5 ${isWishlisted ? 'fill-current text-white' : ''}`} />
                   </button>
                 </div>
+
+                {isAdded && !isAdding && !addError && isAvailable && onViewBag && (
+                  <button
+                    id="modal-view-bag-btn"
+                    type="button"
+                    onClick={onViewBag}
+                    className="w-full py-3 px-5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-semibold uppercase tracking-wider transition-colors flex items-center justify-center gap-2 cursor-pointer shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
+                  >
+                    <ShoppingBag className="w-4 h-4" aria-hidden="true" />
+                    <span>View bag</span>
+                  </button>
+                )}
 
                 {addError && (
                   <div
