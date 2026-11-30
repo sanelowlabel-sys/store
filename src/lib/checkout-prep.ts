@@ -160,6 +160,7 @@ export async function revalidateExistingCartForCheckout(
 export interface StoreCartState {
   cart: ShopifyCart | null;
   isLoading: boolean;
+  isAddPending: boolean;
   isRevalidating: boolean;
   mutationEpoch: number;
   lastRefreshCommitToken: number | null;
@@ -196,6 +197,7 @@ export interface StoreCartCheckoutCoordinator {
   subscribe: (listener: StoreCartListener) => () => void;
   setOnNotify: (onNotify: (message: string) => void) => void;
   isMutationPending: () => boolean;
+  isAddPending: () => boolean;
   loadCart: () => Promise<ShopifyCart | null>;
   addToCart: (params: {
     productTitle: string;
@@ -209,12 +211,46 @@ export interface StoreCartCheckoutCoordinator {
   revalidateForCheckout: (refreshToken?: number) => Promise<ShopifyCart | null>;
 }
 
+export const ADD_TO_BAG_ERROR_MESSAGE =
+  'Unable to add item to your bag. Please try again.';
+
+export type AddToCartResult =
+  | boolean
+  | ShopifyCart
+  | { success: boolean; cart?: ShopifyCart | null; message?: string }
+  | { ok: boolean; cart?: ShopifyCart | null; message?: string }
+  | null
+  | undefined
+  | void;
+
+export function isConfirmedAddToCartResult(result: unknown): boolean {
+  if (result === true) return true;
+  if (!result || typeof result !== 'object') return false;
+
+  const candidate = result as Record<string, unknown>;
+  if ('success' in candidate) {
+    return candidate.success === true;
+  }
+  if ('ok' in candidate) {
+    return candidate.ok === true;
+  }
+  if (
+    typeof candidate.id === 'string' &&
+    candidate.id.trim().length > 0 &&
+    Array.isArray(candidate.lines)
+  ) {
+    return true;
+  }
+  return false;
+}
+
 export function createStoreCartCheckoutCoordinator(
   deps: StoreCartCoordinatorDeps
 ): StoreCartCheckoutCoordinator {
   let state: StoreCartState = {
     cart: deps.initialCart ?? null,
     isLoading: false,
+    isAddPending: false,
     isRevalidating: false,
     mutationEpoch: 0,
     lastRefreshCommitToken: null,
@@ -222,6 +258,7 @@ export function createStoreCartCheckoutCoordinator(
 
   let onNotify = deps.onNotify;
   let activeMutationCount = 0;
+  let activeAddCount = 0;
   let latestRevalidateSeq = 0;
   const listeners = new Set<StoreCartListener>();
 
@@ -234,6 +271,20 @@ export function createStoreCartCheckoutCoordinator(
     state = {
       ...state,
       isLoading: true,
+      mutationEpoch: state.mutationEpoch + 1,
+      lastRefreshCommitToken: null,
+    };
+    emit();
+    return state.mutationEpoch;
+  };
+
+  const beginAddMutation = (): number => {
+    activeAddCount += 1;
+    activeMutationCount += 1;
+    state = {
+      ...state,
+      isLoading: true,
+      isAddPending: true,
       mutationEpoch: state.mutationEpoch + 1,
       lastRefreshCommitToken: null,
     };
@@ -260,6 +311,17 @@ export function createStoreCartCheckoutCoordinator(
     emit();
   };
 
+  const endAddMutation = () => {
+    activeAddCount = Math.max(0, activeAddCount - 1);
+    activeMutationCount = Math.max(0, activeMutationCount - 1);
+    state = {
+      ...state,
+      isLoading: activeMutationCount > 0,
+      isAddPending: activeAddCount > 0,
+    };
+    emit();
+  };
+
   return {
     getState: () => state,
 
@@ -275,6 +337,8 @@ export function createStoreCartCheckoutCoordinator(
     },
 
     isMutationPending: () => activeMutationCount > 0,
+
+    isAddPending: () => activeAddCount > 0,
 
     loadCart: async () => {
       const startEpoch = beginMutation();
@@ -293,7 +357,7 @@ export function createStoreCartCheckoutCoordinator(
     },
 
     addToCart: async ({ productTitle, variantId, variantTitle, quantity = 1 }) => {
-      beginMutation();
+      beginAddMutation();
       try {
         let currentCart = state.cart;
         if (!currentCart) {
@@ -304,7 +368,7 @@ export function createStoreCartCheckoutCoordinator(
         }
 
         if (!currentCart) {
-          onNotify?.('Unable to initialize cart. Please check your connection.');
+          onNotify?.(ADD_TO_BAG_ERROR_MESSAGE);
           return null;
         }
 
@@ -313,22 +377,23 @@ export function createStoreCartCheckoutCoordinator(
         ]);
 
         if (userErrors && userErrors.length > 0) {
-          onNotify?.(userErrors[0].message || 'Could not add variant to bag');
+          onNotify?.(ADD_TO_BAG_ERROR_MESSAGE);
           return null;
         }
 
-        if (cart) {
+        if (cart && typeof cart.id === 'string' && cart.id.trim().length > 0 && Array.isArray(cart.lines)) {
           commitMutationCart(cart);
           onNotify?.(`Added ${quantity}x "${productTitle}" (${variantTitle}) to your bag`);
           return cart;
         }
 
+        onNotify?.(ADD_TO_BAG_ERROR_MESSAGE);
         return null;
       } catch {
-        onNotify?.('Error communicating with Shopify Cart');
+        onNotify?.(ADD_TO_BAG_ERROR_MESSAGE);
         return null;
       } finally {
-        endMutation();
+        endAddMutation();
       }
     },
 
