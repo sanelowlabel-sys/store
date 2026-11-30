@@ -454,10 +454,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({
               <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] space-y-2 text-xs text-[#64748b]">
                 <div className="flex items-center gap-2 font-mono text-[#0f172a] font-bold">
                   <Truck className="w-4 h-4 text-red-600" />
-                  <span>Shopify Fulfilled & Shipped</span>
+                  <span>Delivery information</span>
                 </div>
                 <p className="text-[11px] text-[#64748b] leading-relaxed">
-                  Real-time shipping rates and courier options for your delivery address are calculated securely at Shopify checkout.
+                  Review available delivery options and charges at checkout.
                 </p>
               </div>
             </div>
@@ -689,10 +689,10 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                   </button>
                 </div>
 
-                {/* Trust Seal */}
+                {/* Merch Brand Note */}
                 <div className="p-3 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center gap-2 text-xs text-[#64748b] font-mono shadow-xs">
                   <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                  <span>South Africa Dispatch • Authentic Sanelow Merch</span>
+                  <span>Sanelow Music Group Merch</span>
                 </div>
               </div>
 

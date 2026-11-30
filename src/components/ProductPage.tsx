@@ -463,11 +463,11 @@ export const ProductPage: React.FC<ProductPageProps> = ({
               </div>
             </div>
 
-            {/* Verified Specifications / Features (Only from real data) */}
+            {/* Product Specifications / Features (Only from catalogue data) */}
             {Boolean(product.features && product.features.length > 0) && (
               <div className="pt-4 border-t border-[#e2e8f0] space-y-2">
                 <span className="text-[11px] font-mono font-bold uppercase tracking-wider text-[#64748b]">
-                  Verified Fabric & Craft
+                  Product details
                 </span>
                 <ul className="space-y-1.5 text-xs text-[#0f172a]">
                   {product.features.map((feat, idx) => (
@@ -515,15 +515,15 @@ export const ProductPage: React.FC<ProductPageProps> = ({
             </div>
           </div>
 
-          {/* South Africa Dispatch & Genuine Checkout Guarantee */}
+          {/* Delivery & Bag Checkout Information */}
           <div className="pt-6 border-t border-[#e2e8f0] grid grid-cols-1 sm:grid-cols-2 gap-2.5 sm:gap-3 text-xs text-[#64748b] font-mono">
             <div className="flex items-center gap-2">
               <Truck className="w-4 h-4 text-red-600 shrink-0" />
-              <span>South Africa Dispatch</span>
+              <span>Delivery options at checkout</span>
             </div>
             <div className="flex items-center gap-2">
               <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-              <span>Shopify Certified Checkout</span>
+              <span>Continue to checkout from your bag</span>
             </div>
           </div>
         </div>
