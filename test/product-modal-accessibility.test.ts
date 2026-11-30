@@ -3,7 +3,9 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
 import { ProductModal, type FallbackFocusTarget } from '../src/components/ProductModal';
+import { ProductPage } from '../src/components/ProductPage';
 import { WishlistDrawer } from '../src/components/WishlistDrawer';
 import { CartDrawer } from '../src/components/CartDrawer';
 import { CustomerPortalModal } from '../src/components/CustomerPortalModal';
@@ -1947,6 +1949,57 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
         await dom.cleanup();
       }
     }
+  });
+
+  it('12. Static copy regression: ProductPage and ProductModal render neutral delivery/checkout copy without removed claims', () => {
+    const product = makeProduct({
+      features: ['100% heavyweight cotton', 'Custom woven label'],
+    });
+
+    const pageHtml = renderToStaticMarkup(
+      React.createElement(ProductPage, {
+        product,
+        currency: 'USD',
+        isWishlisted: false,
+        onToggleWishlist: () => {},
+        onAddToCart: () => {},
+        onBackToCatalogue: () => {},
+      })
+    );
+
+    assert.ok(pageHtml.includes('Delivery options at checkout'));
+    assert.ok(pageHtml.includes('Continue to checkout from your bag'));
+    assert.ok(pageHtml.includes('Product details'));
+    assert.ok(pageHtml.includes('100% heavyweight cotton'));
+    assert.ok(!pageHtml.includes('South Africa Dispatch'));
+    assert.ok(!pageHtml.includes('Shopify Certified Checkout'));
+    assert.ok(!pageHtml.includes('Verified Fabric &amp; Craft'));
+    assert.ok(!pageHtml.includes('Verified Fabric & Craft'));
+
+    const modalHtml = renderToStaticMarkup(
+      React.createElement(ProductModal, {
+        product,
+        currency: 'USD',
+        isWishlisted: false,
+        onToggleWishlist: () => {},
+        onAddToCart: () => {},
+        onClose: () => {},
+      })
+    );
+
+    assert.ok(modalHtml.includes('Delivery information'));
+    assert.ok(modalHtml.includes('Review available delivery options and charges at checkout.'));
+    assert.ok(modalHtml.includes('Sanelow Music Group Merch'));
+    assert.ok(modalHtml.includes('100% heavyweight cotton'));
+    assert.ok(!modalHtml.includes('Shopify Fulfilled &amp; Shipped'));
+    assert.ok(!modalHtml.includes('Shopify Fulfilled & Shipped'));
+    assert.ok(
+      !modalHtml.includes(
+        'Real-time shipping rates and courier options for your delivery address are calculated securely at Shopify checkout.'
+      )
+    );
+    assert.ok(!modalHtml.includes('South Africa Dispatch'));
+    assert.ok(!modalHtml.includes('Authentic Sanelow Merch'));
   });
 });
 
