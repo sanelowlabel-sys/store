@@ -214,6 +214,20 @@ export default function App() {
     ];
   }, []);
 
+  const getCartFallbackFocusTarget = useCallback(() => {
+    if (typeof document === 'undefined') return null;
+    return [
+      document.getElementById('cart-drawer-btn'),
+      document.getElementById('mobile-menu-btn'),
+    ];
+  }, []);
+
+  const handleViewBagFromModal = useCallback(() => {
+    setSelectedProduct(null);
+    setProductModalSource(null);
+    setIsCartOpen(true);
+  }, []);
+
   useEffect(() => {
     if (!selectedProduct) {
       setProductModalSource(null);
@@ -1212,6 +1226,7 @@ export default function App() {
         onToggleWishlist={handleToggleWishlist}
         onAddToCart={(prod, variant, qty) => handleAddToCart(prod, variant, qty)}
         isAddToCartPending={cartState.isAddPending}
+        onViewBag={handleViewBagFromModal}
         onClose={() => {
           setSelectedProduct(null);
           setProductModalSource(null);
@@ -1235,6 +1250,7 @@ export default function App() {
         onApplyDiscount={handleApplyDiscount}
         onBrowseProducts={scrollToCatalog}
         onRevalidateCart={handleRevalidateCart}
+        fallbackFocusTarget={getCartFallbackFocusTarget}
       />
 
       {/* Direct Shopify Checkout Redirect Modal */}
