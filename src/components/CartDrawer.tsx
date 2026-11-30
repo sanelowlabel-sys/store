@@ -24,7 +24,17 @@ import {
   CheckoutPrepState,
   createCheckoutPreparationController,
 } from '../lib/checkout-prep';
-import { acquireOverlayRestrictions } from '../lib/overlay-restrictions';
+import {
+  acquireOverlayRestrictions,
+  findClosestDialog,
+  getActiveModalStack,
+  getTabbableElements,
+  hasHigherActiveModal,
+  isDialogStillMountedAndVisible,
+  isElementHiddenOrInert,
+  isModalTopmost,
+  isUsableFocusRestoreTarget,
+} from '../lib/overlay-restrictions';
 
 interface MoneyValue {
   amount?: string | number | null;
@@ -89,120 +99,19 @@ function parseCartMoney(money: MoneyValue | null | undefined): ParsedMoney | nul
   };
 }
 
-function isElementHiddenOrInert(el: HTMLElement, stopAt?: HTMLElement | null): boolean {
-  let cur: HTMLElement | null = el;
-  while (cur && cur !== stopAt) {
-    if (
-      cur.hasAttribute?.('hidden') ||
-      (cur as unknown as { hidden?: boolean }).hidden === true ||
-      cur.getAttribute?.('aria-hidden') === 'true' ||
-      cur.hasAttribute?.('inert') ||
-      (cur as unknown as { inert?: boolean }).inert === true ||
-      cur.style?.display === 'none' ||
-      cur.style?.visibility === 'hidden'
-    ) {
-      return true;
-    }
-    cur = cur.parentElement;
-  }
-  return false;
-}
-
-function isTabbableElement(el: HTMLElement, container: HTMLElement): boolean {
-  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
-  const tag = el.tagName?.toUpperCase();
-  if (tag === 'INPUT' && el.getAttribute?.('type') === 'hidden') return false;
-  const tabIndexAttr = el.getAttribute?.('tabindex');
-  if (tabIndexAttr !== null && tabIndexAttr !== undefined) {
-    const parsed = Number(tabIndexAttr);
-    if (!Number.isFinite(parsed) || parsed < 0) return false;
-  } else {
-    const isNativelyTabbable =
-      tag === 'BUTTON' ||
-      tag === 'INPUT' ||
-      tag === 'SELECT' ||
-      tag === 'TEXTAREA' ||
-      (tag === 'A' && el.hasAttribute?.('href'));
-    if (!isNativelyTabbable) return false;
-  }
-  return !isElementHiddenOrInert(el, container);
-}
-
-function getTabbableElements(container: HTMLElement): HTMLElement[] {
-  const candidates: HTMLElement[] =
-    typeof container.querySelectorAll === 'function'
-      ? (Array.from(
-          container.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')
-        ) as HTMLElement[])
-      : (() => {
-          const collected: HTMLElement[] = [];
-          const walk = (node: Node) => {
-            const children = (node as HTMLElement).children
-              ? Array.from((node as HTMLElement).children)
-              : Array.from(node.childNodes || []);
-            for (const child of children) {
-              if (child.nodeType === 1) {
-                collected.push(child as HTMLElement);
-                walk(child);
-              }
-            }
-          };
-          walk(container);
-          return collected;
-        })();
-
-  return candidates.filter((el) => isTabbableElement(el, container));
-}
-
-function isUsableFocusRestoreTarget(el: HTMLElement, drawerEl: HTMLElement): boolean {
-  if (!el || typeof el.focus !== 'function') return false;
-  if (typeof document === 'undefined') return false;
-  if (el === document.body || el === document.documentElement) return false;
-  if (drawerEl.contains(el)) return false;
-  if ('isConnected' in el && el.isConnected === false) return false;
-  if (document.body && typeof document.body.contains === 'function' && !document.body.contains(el)) {
-    return false;
-  }
-  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
-  if (isElementHiddenOrInert(el)) return false;
-  return true;
-}
-
-function findClosestDialog(el: HTMLElement | null): HTMLElement | null {
-  let cur: HTMLElement | null = el;
-  while (cur) {
-    const role = cur.getAttribute?.('role');
-    if (role === 'dialog' || role === 'alertdialog') return cur;
-    cur = cur.parentElement;
-  }
-  return null;
-}
-
-function getActiveModalStack(): HTMLElement[] {
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return [];
-  }
-  const modals = Array.from(
-    document.querySelectorAll('[role="dialog"][aria-modal="true"]')
-  ) as HTMLElement[];
-  return modals.filter(
-    (m) => !('isConnected' in m && m.isConnected === false) && !isElementHiddenOrInert(m)
-  );
-}
-
 function isCartDrawerTopmostModal(drawerEl: HTMLElement): boolean {
-  if (typeof document === 'undefined') return true;
-  if (isElementHiddenOrInert(drawerEl)) return false;
-
-  const activeModals = getActiveModalStack();
-  const idx = activeModals.indexOf(drawerEl);
-  if (idx !== -1) {
-    return idx === activeModals.length - 1;
+  if (!isModalTopmost(drawerEl)) {
+    return false;
   }
 
   const activeEl = document.activeElement as HTMLElement | null;
   const activeDialog = findClosestDialog(activeEl);
-  if (activeDialog && activeDialog !== drawerEl && !isElementHiddenOrInert(activeDialog)) {
+  if (
+    activeDialog &&
+    activeDialog !== drawerEl &&
+    !isElementHiddenOrInert(activeDialog) &&
+    getActiveModalStack().indexOf(drawerEl) === -1
+  ) {
     return false;
   }
   return true;
@@ -429,18 +338,14 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
       restrictionsHandle.release();
 
+      if (isDialogStillMountedAndVisible(drawerEl)) {
+        return;
+      }
+
       const opener = previousFocusRef.current;
       previousFocusRef.current = null;
 
-      const activeModals = getActiveModalStack();
-      const drawerIdx = activeModals.indexOf(drawerEl);
-      const hasHigherModal =
-        drawerIdx !== -1
-          ? drawerIdx < activeModals.length - 1
-          : activeModals.some(
-              (m) => m !== drawerEl && !drawerEl.contains(m) && !existingUnderlyingModals.has(m)
-            );
-      if (hasHigherModal) {
+      if (hasHigherActiveModal(drawerEl, existingUnderlyingModals)) {
         return;
       }
 
@@ -449,6 +354,7 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         return;
       }
 
+      const activeModals = getActiveModalStack();
       const remainingModals = activeModals.filter((m) => m !== drawerEl && !drawerEl.contains(m));
       const topRemainingModal = remainingModals[remainingModals.length - 1];
       if (topRemainingModal) {

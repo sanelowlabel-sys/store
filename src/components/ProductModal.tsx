@@ -11,159 +11,20 @@ import {
 } from 'lucide-react';
 import { Product, ShopifyVariant, ProductColor } from '../types';
 import { formatPrice } from '../lib/shopify';
-import { acquireOverlayRestrictions } from '../lib/overlay-restrictions';
+import {
+  acquireOverlayRestrictions,
+  findClosestDialog,
+  getActiveModalStack,
+  getTabbableElements,
+  hasHigherActiveModal,
+  isDialogStillMountedAndVisible,
+  isElementHiddenOrInert,
+  isModalTopmost,
+  isUsableFocusRestoreTarget,
+  type FallbackFocusTarget,
+} from '../lib/overlay-restrictions';
 
-export type FallbackFocusTarget =
-  | HTMLElement
-  | null
-  | (() => HTMLElement | null | Array<HTMLElement | null>);
-
-function isElementHiddenOrInert(el: HTMLElement, stopAt?: HTMLElement | null): boolean {
-  const getComputed =
-    typeof window !== 'undefined' && typeof window.getComputedStyle === 'function'
-      ? window.getComputedStyle
-      : null;
-
-  let cur: HTMLElement | null = el;
-  while (cur && cur !== stopAt) {
-    if (
-      cur.hasAttribute?.('hidden') ||
-      (cur as unknown as { hidden?: boolean }).hidden === true ||
-      cur.getAttribute?.('aria-hidden') === 'true' ||
-      cur.hasAttribute?.('inert') ||
-      (cur as unknown as { inert?: boolean }).inert === true ||
-      cur.style?.display === 'none' ||
-      cur.style?.visibility === 'hidden'
-    ) {
-      return true;
-    }
-    if (getComputed) {
-      try {
-        const computed = getComputed(cur);
-        if (computed && (computed.display === 'none' || computed.visibility === 'hidden')) {
-          return true;
-        }
-      } catch {
-        // Ignore non-Element or detached computed style lookup failures
-      }
-    }
-    cur = cur.parentElement;
-  }
-  return false;
-}
-
-function isTabbableElement(el: HTMLElement, container: HTMLElement): boolean {
-  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
-  const tag = el.tagName?.toUpperCase();
-  if (tag === 'INPUT' && el.getAttribute?.('type') === 'hidden') return false;
-  const tabIndexAttr = el.getAttribute?.('tabindex');
-  if (tabIndexAttr !== null && tabIndexAttr !== undefined) {
-    const parsed = Number(tabIndexAttr);
-    if (!Number.isFinite(parsed) || parsed < 0) return false;
-  } else {
-    const isNativelyTabbable =
-      tag === 'BUTTON' ||
-      tag === 'INPUT' ||
-      tag === 'SELECT' ||
-      tag === 'TEXTAREA' ||
-      (tag === 'A' && el.hasAttribute?.('href'));
-    if (!isNativelyTabbable) return false;
-  }
-  return !isElementHiddenOrInert(el, container);
-}
-
-function getTabbableElements(container: HTMLElement): HTMLElement[] {
-  const candidates: HTMLElement[] =
-    typeof container.querySelectorAll === 'function'
-      ? (Array.from(
-          container.querySelectorAll('a[href], button, input, select, textarea, [tabindex]')
-        ) as HTMLElement[])
-      : (() => {
-          const collected: HTMLElement[] = [];
-          const walk = (node: Node) => {
-            const children = (node as HTMLElement).children
-              ? Array.from((node as HTMLElement).children)
-              : Array.from(node.childNodes || []);
-            for (const child of children) {
-              if (child.nodeType === 1) {
-                collected.push(child as HTMLElement);
-                walk(child);
-              }
-            }
-          };
-          walk(container);
-          return collected;
-        })();
-
-  return candidates.filter((el) => isTabbableElement(el, container));
-}
-
-function isUsableFocusRestoreTarget(el: HTMLElement, modalEl: HTMLElement): boolean {
-  if (!el || typeof el.focus !== 'function') return false;
-  if (typeof document === 'undefined') return false;
-  if (el === document.body || el === document.documentElement) return false;
-  if (modalEl.contains(el)) return false;
-  if ('isConnected' in el && el.isConnected === false) return false;
-  if (document.body && typeof document.body.contains === 'function' && !document.body.contains(el)) {
-    return false;
-  }
-  if ((el as HTMLButtonElement).disabled || el.hasAttribute?.('disabled')) return false;
-  if (isElementHiddenOrInert(el)) return false;
-  return true;
-}
-
-function findClosestDialog(el: HTMLElement | null): HTMLElement | null {
-  let cur: HTMLElement | null = el;
-  while (cur) {
-    const role = cur.getAttribute?.('role');
-    if (role === 'dialog' || role === 'alertdialog') return cur;
-    cur = cur.parentElement;
-  }
-  return null;
-}
-
-function getActiveModalStack(): HTMLElement[] {
-  if (typeof document === 'undefined' || typeof document.querySelectorAll !== 'function') {
-    return [];
-  }
-  const modals = Array.from(
-    document.querySelectorAll('[role="dialog"][aria-modal="true"]')
-  ) as HTMLElement[];
-  return modals.filter(
-    (m) => !('isConnected' in m && m.isConnected === false) && !isElementHiddenOrInert(m)
-  );
-}
-
-function isProductModalTopmost(modalEl: HTMLElement): boolean {
-  if (typeof document === 'undefined') return true;
-  if (isElementHiddenOrInert(modalEl)) return false;
-
-  const activeModals = getActiveModalStack();
-  const idx = activeModals.indexOf(modalEl);
-  if (idx !== -1) {
-    return idx === activeModals.length - 1;
-  }
-
-  return activeModals.length === 0;
-}
-
-function hasHigherActiveModal(
-  modalEl: HTMLElement,
-  existingUnderlyingModals?: Set<HTMLElement>
-): boolean {
-  if (typeof document === 'undefined') return false;
-  const activeModals = getActiveModalStack();
-  const idx = activeModals.indexOf(modalEl);
-  if (idx !== -1) {
-    return idx < activeModals.length - 1;
-  }
-  return activeModals.some(
-    (m) =>
-      m !== modalEl &&
-      !modalEl.contains(m) &&
-      !(existingUnderlyingModals && existingUnderlyingModals.has(m))
-  );
-}
+export type { FallbackFocusTarget };
 
 interface ProductModalProps {
   product: Product | null;
@@ -291,8 +152,6 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       !modalEl.contains(activeBeforeOpen)
     ) {
       previousFocusRef.current = activeBeforeOpen;
-    } else {
-      previousFocusRef.current = null;
     }
 
     const initialStack = getActiveModalStack();
@@ -333,7 +192,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       ) {
         return;
       }
-      if (!isProductModalTopmost(modalEl)) {
+      if (!isModalTopmost(modalEl)) {
         return;
       }
 
@@ -344,12 +203,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({
         if (targetDialog && targetDialog !== modalEl) {
           return;
         }
-        if (
-          target &&
-          !overlayEl.contains(target) &&
-          target !== document.body &&
-          target !== document.documentElement
-        ) {
+        const isDocumentTarget =
+          target === document.body ||
+          target === document.documentElement ||
+          (target as unknown) === document;
+        if (target && !overlayEl.contains(target) && !isDocumentTarget) {
           return;
         }
         if (
@@ -399,7 +257,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       const target = e.target as HTMLElement | null;
       if (!target) return;
       if (modalEl.contains(target)) return;
-      if (!isProductModalTopmost(modalEl)) return;
+      if (!isModalTopmost(modalEl)) return;
       moveInitialFocus();
     };
 
@@ -411,6 +269,11 @@ export const ProductModal: React.FC<ProductModalProps> = ({
       document.removeEventListener('focusin', handleFocusIn);
 
       restrictionsHandle.release();
+
+      // During StrictMode simulated cleanup while still mounted & visible, preserve opener ref without bouncing focus.
+      if (isDialogStillMountedAndVisible(modalEl)) {
+        return;
+      }
 
       const opener = previousFocusRef.current;
       previousFocusRef.current = null;
