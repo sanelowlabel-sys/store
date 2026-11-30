@@ -462,10 +462,13 @@ class MockElement extends MockNode {
   focus() {
     if (!this.isConnected) return;
     if (this.disabled || this.hasAttribute('disabled')) return;
-    const computedFn = this.ownerDocument?.defaultView?.getComputedStyle;
+    const defaultView = this.ownerDocument?.defaultView;
     let cur: MockElement | null = this;
     while (cur) {
-      const comp = typeof computedFn === 'function' ? computedFn(cur) : null;
+      const comp =
+        defaultView && typeof defaultView.getComputedStyle === 'function'
+          ? defaultView.getComputedStyle(cur)
+          : null;
       if (
         cur.inert ||
         cur.hasAttribute('inert') ||
@@ -635,7 +638,7 @@ function findElements(root: MockNode, predicate: (el: MockElement) => boolean): 
 }
 
 function getDocumentTabbableElements(doc: MockDocument): MockElement[] {
-  const computedFn = doc.defaultView?.getComputedStyle;
+  const defaultView = doc.defaultView;
   return doc.body
     .querySelectorAll('a[href], button, input, select, textarea, [tabindex]')
     .filter((el) => {
@@ -644,7 +647,10 @@ function getDocumentTabbableElements(doc: MockDocument): MockElement[] {
       if (el.tabIndex < 0) return false;
       let cur: MockElement | null = el;
       while (cur) {
-        const comp = typeof computedFn === 'function' ? computedFn(cur) : null;
+        const comp =
+          defaultView && typeof defaultView.getComputedStyle === 'function'
+            ? defaultView.getComputedStyle(cur)
+            : null;
         if (
           cur.inert ||
           cur.hasAttribute('inert') ||
@@ -681,10 +687,15 @@ async function mountTestDom(
   const win: any = {
     document: doc,
     HTMLIFrameElement: class {},
-    getComputedStyle: (el: MockElement) => ({
-      display: el.computedStyleOverride?.display ?? el.style?.display ?? 'block',
-      visibility: el.computedStyleOverride?.visibility ?? el.style?.visibility ?? 'visible',
-    }),
+    getComputedStyle(this: any, el: MockElement) {
+      if (this !== win) {
+        throw new TypeError("Failed to execute 'getComputedStyle' on 'Window': Illegal invocation");
+      }
+      return {
+        display: el.computedStyleOverride?.display ?? el.style?.display ?? 'block',
+        visibility: el.computedStyleOverride?.visibility ?? el.style?.visibility ?? 'visible',
+      };
+    },
     getSelection: () => ({
       anchorNode: null,
       anchorOffset: 0,
@@ -1653,4 +1664,289 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
       'ProductPage must not close on Escape'
     );
   });
+
+  it('10. WishlistDrawer dialog semantics, initial focus, Tab/Shift+Tab containment, scoped Escape, background isolation, and StrictMode cleanup', async () => {
+    const product = makeProduct();
+
+    function WishlistHost() {
+      const [isWishlistOpen, setIsWishlistOpen] = React.useState(false);
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(
+          'header',
+          { id: 'wl-header' },
+          React.createElement('button', { id: 'wl-nav-btn', type: 'button' }, 'Nav'),
+          React.createElement(
+            'button',
+            {
+              id: 'wishlist-drawer-btn',
+              type: 'button',
+              onClick: () => setIsWishlistOpen(true),
+            },
+            'Saved items'
+          )
+        ),
+        React.createElement(
+          'main',
+          { id: 'wl-main' },
+          React.createElement('button', { id: 'wl-main-btn', type: 'button' }, 'Background CTA')
+        ),
+        React.createElement(WishlistDrawer, {
+          isOpen: isWishlistOpen,
+          onClose: () => setIsWishlistOpen(false),
+          wishlist: [product],
+          onRemoveFromWishlist: () => {},
+          onAddToCart: () => {},
+          onQuickView: () => {},
+        })
+      );
+    }
+
+    const dom = await mountTestDom(() => React.createElement(WishlistHost), {
+      strictMode: true,
+      initialOverflow: 'scroll',
+    });
+
+    try {
+      const header = dom.getById('wl-header')!;
+      const main = dom.getById('wl-main')!;
+      const heartBtn = dom.getById('wishlist-drawer-btn')!;
+
+      // Activate heart button via keyboard-style click
+      await dom.click(heartBtn);
+
+      const drawer = dom.getById('wishlist-drawer-container');
+      assert.ok(drawer, 'WishlistDrawer must open');
+      assert.equal(drawer.getAttribute('role'), 'dialog');
+      assert.equal(drawer.getAttribute('aria-modal'), 'true');
+      assert.equal(drawer.getAttribute('aria-labelledby'), 'wishlist-drawer-heading');
+      assert.equal(drawer.getAttribute('tabindex'), '-1');
+
+      const heading = dom.getById('wishlist-drawer-heading');
+      assert.ok(heading && heading.textContent.includes('Saved Merch (1)'));
+
+      const closeBtn = dom.getById('close-wishlist-drawer-btn')!;
+      const removeBtn = dom.getByAriaLabel('Remove')!;
+      const viewAddBtn = dom.getButtonsByText('View & Add')[0];
+
+      assert.ok(
+        dom.doc.activeElement === closeBtn,
+        'Initial focus must move into WishlistDrawer close button'
+      );
+      assert.equal(header.hasAttribute('inert'), true);
+      assert.equal(header.getAttribute('aria-hidden'), 'true');
+      assert.equal(main.hasAttribute('inert'), true);
+      assert.equal(main.getAttribute('aria-hidden'), 'true');
+      assert.equal(dom.doc.body.style.overflow, 'hidden');
+
+      // Forward Tab cycles strictly within WishlistDrawer (never reaching background)
+      await dom.pressKey('Tab');
+      assert.ok(dom.doc.activeElement === removeBtn);
+      await dom.pressKey('Tab');
+      assert.ok(dom.doc.activeElement === viewAddBtn);
+      await dom.pressKey('Tab');
+      assert.ok(
+        dom.doc.activeElement === closeBtn,
+        'Forward Tab from last control in WishlistDrawer must wrap to close button'
+      );
+
+      // Reverse Shift+Tab wraps cleanly back to View & Add
+      await dom.pressKey('Tab', { shiftKey: true });
+      assert.ok(dom.doc.activeElement === viewAddBtn);
+
+      // Escape on aria-expanded="true" control does not close drawer
+      viewAddBtn.setAttribute('aria-expanded', 'true');
+      await dom.pressKey('Escape', { target: viewAddBtn });
+      assert.ok(dom.getById('wishlist-drawer-container'));
+      viewAddBtn.removeAttribute('aria-expanded');
+
+      // Normal Escape closes WishlistDrawer, releases restrictions & listeners, and restores focus to heartBtn
+      await dom.pressKey('Escape');
+      assert.equal(dom.getById('wishlist-drawer-container'), null);
+      assert.equal(header.hasAttribute('inert'), false);
+      assert.equal(header.getAttribute('aria-hidden'), null);
+      assert.equal(main.hasAttribute('inert'), false);
+      assert.equal(main.getAttribute('aria-hidden'), null);
+      assert.equal(dom.doc.body.style.overflow, 'scroll');
+      assert.equal((dom.doc.listeners.keydown || []).length, 0);
+      assert.equal((dom.doc.listeners.focusin || []).length, 0);
+      assert.ok(
+        dom.doc.activeElement === heartBtn,
+        'Focus must return to #wishlist-drawer-btn after closing WishlistDrawer with Escape'
+      );
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  it('11. Full Saved items -> View & Add -> ProductModal -> Escape flow in StrictMode and CSS-hidden mobile heart fallback', async () => {
+    const product = makeProduct();
+
+    function FullTransitionHost() {
+      const [isWishlistOpen, setIsWishlistOpen] = React.useState(false);
+      const [selectedProduct, setSelectedProduct] = React.useState<Product | null>(null);
+      const [productModalSource, setProductModalSource] = React.useState<'wishlist-drawer' | null>(
+        null
+      );
+
+      const getFallback = React.useCallback<() => Array<HTMLElement | null>>(() => {
+        return [
+          document.getElementById('wishlist-drawer-btn'),
+          document.getElementById('mobile-menu-btn'),
+        ];
+      }, []);
+
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(
+          'header',
+          { id: 'full-header' },
+          React.createElement(
+            'button',
+            {
+              id: 'mobile-menu-btn',
+              type: 'button',
+              onClick: () => setIsWishlistOpen(true),
+            },
+            'Menu'
+          ),
+          React.createElement(
+            'button',
+            {
+              id: 'wishlist-drawer-btn',
+              type: 'button',
+              onClick: () => setIsWishlistOpen(true),
+            },
+            'Saved'
+          )
+        ),
+        React.createElement(
+          'main',
+          { id: 'full-main' },
+          React.createElement('button', { id: 'full-bg-btn', type: 'button' }, 'Shop')
+        ),
+        React.createElement(WishlistDrawer, {
+          isOpen: isWishlistOpen,
+          onClose: () => setIsWishlistOpen(false),
+          wishlist: [product],
+          onRemoveFromWishlist: () => {},
+          onAddToCart: (prod) => {
+            setProductModalSource('wishlist-drawer');
+            setSelectedProduct(prod);
+          },
+          onQuickView: () => {},
+          fallbackFocusTarget: getFallback as FallbackFocusTarget,
+        }),
+        React.createElement(ProductModal, {
+          product: selectedProduct,
+          isWishlisted: true,
+          onToggleWishlist: () => {},
+          onAddToCart: () => {},
+          onClose: () => {
+            setSelectedProduct(null);
+            setProductModalSource(null);
+          },
+          fallbackFocusTarget:
+            productModalSource === 'wishlist-drawer' ? (getFallback as FallbackFocusTarget) : undefined,
+        })
+      );
+    }
+
+    // Desktop viewport (StrictMode): #wishlist-drawer-btn visible
+    {
+      const dom = await mountTestDom(() => React.createElement(FullTransitionHost), {
+        strictMode: true,
+        initialOverflow: 'auto',
+      });
+
+      try {
+        const header = dom.getById('full-header')!;
+        const main = dom.getById('full-main')!;
+        const heartBtn = dom.getById('wishlist-drawer-btn')!;
+
+        await dom.click(heartBtn);
+        assert.ok(dom.doc.activeElement === dom.getById('close-wishlist-drawer-btn'));
+
+        // Tab to View & Add inside WishlistDrawer, then activate it
+        await dom.pressKey('Tab');
+        await dom.pressKey('Tab');
+        const viewAddBtn = dom.getButtonsByText('View & Add')[0];
+        assert.ok(dom.doc.activeElement === viewAddBtn);
+        await dom.click(viewAddBtn);
+
+        // WishlistDrawer must close without restoring focus to background; ProductModal takes focus & ownership
+        assert.equal(dom.getById('wishlist-drawer-container'), null);
+        const productModal = dom.getById('product-modal-container');
+        assert.ok(productModal, 'ProductModal must be open');
+        const closeProdBtn = dom.getById('close-product-modal-btn')!;
+        assert.ok(
+          dom.doc.activeElement === closeProdBtn,
+          'Focus must sit directly on #close-product-modal-btn after View & Add'
+        );
+        assert.equal(header.hasAttribute('inert'), true, 'Background header must stay inert during transition');
+        assert.equal(main.getAttribute('aria-hidden'), 'true');
+        assert.equal(dom.doc.body.style.overflow, 'hidden');
+        assert.equal((dom.doc.listeners.keydown || []).length, 1, 'Only ProductModal listener should remain active');
+
+        // Press Escape while focus is on #close-product-modal-btn
+        await dom.pressKey('Escape');
+        assert.equal(dom.getById('product-modal-container'), null, 'Escape must close ProductModal');
+        assert.equal(header.hasAttribute('inert'), false);
+        assert.equal(main.getAttribute('aria-hidden'), null);
+        assert.equal(dom.doc.body.style.overflow, 'auto');
+        assert.equal((dom.doc.listeners.keydown || []).length, 0);
+        assert.equal((dom.doc.listeners.focusin || []).length, 0);
+        assert.ok(
+          dom.doc.activeElement === heartBtn,
+          'Closing ProductModal opened from Saved items must return focus to visible #wishlist-drawer-btn'
+        );
+
+        // Also confirm Escape dispatched at document level while ProductModal is topmost closes cleanly
+        await dom.click(heartBtn);
+        await dom.click(dom.getButtonsByText('View & Add')[0]);
+        assert.ok(dom.getById('product-modal-container'));
+        await React.act(async () => {
+          dom.doc.body.dispatchEvent({ type: 'keydown', key: 'Escape', bubbles: true, cancelable: true });
+        });
+        assert.equal(dom.getById('product-modal-container'), null);
+        assert.ok(dom.doc.activeElement === heartBtn);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // Mobile narrow viewport (<380px, StrictMode): #wishlist-drawer-btn hidden via computed display:none (CSS class)
+    {
+      const dom = await mountTestDom(() => React.createElement(FullTransitionHost), {
+        strictMode: true,
+      });
+
+      try {
+        const heartBtn = dom.getById('wishlist-drawer-btn')!;
+        const menuBtn = dom.getById('mobile-menu-btn')!;
+        // Simulate Tailwind `hidden min-[380px]:flex` (no inline style, only computed display: none)
+        heartBtn.computedStyleOverride = { display: 'none' };
+
+        await dom.click(menuBtn);
+        assert.ok(dom.getById('wishlist-drawer-container'));
+
+        const viewAddBtn = dom.getButtonsByText('View & Add')[0];
+        await dom.click(viewAddBtn);
+        assert.ok(dom.getById('product-modal-container'));
+        assert.ok(dom.doc.activeElement === dom.getById('close-product-modal-btn'));
+
+        await dom.pressKey('Escape');
+        assert.equal(dom.getById('product-modal-container'), null);
+        assert.ok(
+          dom.doc.activeElement === menuBtn,
+          'Must detect computed display:none via bound window.getComputedStyle and fall back to #mobile-menu-btn'
+        );
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
 });
+
