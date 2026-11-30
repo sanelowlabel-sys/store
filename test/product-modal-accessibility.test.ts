@@ -9,6 +9,7 @@ import { ProductPage } from '../src/components/ProductPage';
 import { WishlistDrawer } from '../src/components/WishlistDrawer';
 import { CartDrawer } from '../src/components/CartDrawer';
 import { CustomerPortalModal } from '../src/components/CustomerPortalModal';
+import { Navbar } from '../src/components/Navbar';
 import type { Product, ShopifyCart, ShopifyVariant } from '../src/types';
 
 function makeProduct(overrides: Partial<Product> = {}): Product {
@@ -2000,6 +2001,129 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
     );
     assert.ok(!modalHtml.includes('South Africa Dispatch'));
     assert.ok(!modalHtml.includes('Authentic Sanelow Merch'));
+  });
+
+  it('13. Mounted Navbar header heart below 380px opens WishlistDrawer and receives restored focus after ProductModal Escape', async () => {
+    const product = makeProduct();
+
+    function NavbarTransitionHost() {
+      const [isWishlistOpen, setIsWishlistOpen] = React.useState(false);
+      const [selectedProduct, setSelectedProduct] = React.useState<Product | null>(null);
+      const [productModalSource, setProductModalSource] = React.useState<'wishlist-drawer' | null>(
+        null
+      );
+
+      const getFallback = React.useCallback<() => Array<HTMLElement | null>>(() => {
+        return [
+          document.getElementById('wishlist-drawer-btn'),
+          document.getElementById('mobile-menu-btn'),
+        ];
+      }, []);
+
+      return React.createElement(
+        React.Fragment,
+        null,
+        React.createElement(Navbar, {
+          currentCategory: 'all',
+          onSelectCategory: () => {},
+          currency: 'USD',
+          onSelectCurrency: () => {},
+          cartCount: 1,
+          cartTotalAmount: 85,
+          wishlistCount: 1,
+          onOpenCart: () => {},
+          onOpenWishlist: () => setIsWishlistOpen(true),
+          onOpenTrackOrder: () => {},
+          onOpenCustomerPortal: () => {},
+          onNavigateAccount: () => {},
+          searchQuery: '',
+          onSearchChange: () => {},
+          onNavigateGallery: () => {},
+        }),
+        React.createElement(WishlistDrawer, {
+          isOpen: isWishlistOpen,
+          onClose: () => setIsWishlistOpen(false),
+          wishlist: [product],
+          onRemoveFromWishlist: () => {},
+          onAddToCart: (prod) => {
+            setProductModalSource('wishlist-drawer');
+            setSelectedProduct(prod);
+          },
+          onQuickView: () => {},
+          fallbackFocusTarget: getFallback as FallbackFocusTarget,
+        }),
+        React.createElement(ProductModal, {
+          product: selectedProduct,
+          isWishlisted: true,
+          onToggleWishlist: () => {},
+          onAddToCart: () => {},
+          onClose: () => {
+            setSelectedProduct(null);
+            setProductModalSource(null);
+          },
+          fallbackFocusTarget:
+            productModalSource === 'wishlist-drawer' ? (getFallback as FallbackFocusTarget) : undefined,
+        })
+      );
+    }
+
+    const dom = await mountTestDom(() => React.createElement(NavbarTransitionHost), {
+      strictMode: true,
+      initialOverflow: 'auto',
+    });
+
+    try {
+      const heartBtn = dom.getById('wishlist-drawer-btn')!;
+      const cartBtn = dom.getById('cart-drawer-btn')!;
+      let header: MockElement | null = heartBtn.parentElement;
+      while (header && header.tagName !== 'HEADER') {
+        header = header.parentElement;
+      }
+
+      assert.ok(heartBtn, 'Mounted Navbar must expose #wishlist-drawer-btn');
+      assert.ok(cartBtn, 'Mounted Navbar must expose #cart-drawer-btn');
+      assert.ok(header, 'Mounted Navbar must render a <header> landmark');
+      assert.ok(
+        !(heartBtn.getAttribute('class') || '').includes('hidden'),
+        'Header heart button must not carry hidden classes that suppress it below 380px'
+      );
+      assert.equal(heartBtn.getAttribute('aria-label'), 'View Wishlist');
+      const headerWishlistButtons = header!
+        .querySelectorAll('button')
+        .filter((el) => el.id === 'wishlist-drawer-btn');
+      assert.equal(
+        headerWishlistButtons.length,
+        1,
+        'Header must contain a single #wishlist-drawer-btn without duplicates'
+      );
+      const heartParentChildren = heartBtn.parentElement!.children;
+      assert.equal(
+        heartParentChildren.indexOf(cartBtn),
+        heartParentChildren.indexOf(heartBtn) + 1,
+        '#wishlist-drawer-btn must sit immediately beside #cart-drawer-btn'
+      );
+
+      // Click header heart -> WishlistDrawer opens
+      await dom.click(heartBtn);
+      assert.ok(dom.getById('wishlist-drawer-container'), 'Clicking #wishlist-drawer-btn must open WishlistDrawer');
+
+      // Transition via View & Add -> ProductModal opens cleanly and header becomes inert
+      await dom.click(dom.getButtonsByText('View & Add')[0]);
+      assert.equal(dom.getById('wishlist-drawer-container'), null);
+      assert.ok(dom.getById('product-modal-container'));
+      assert.equal(header.hasAttribute('inert'), true);
+
+      // Escape closes ProductModal and restores focus to the visible header heart (#wishlist-drawer-btn)
+      await dom.pressKey('Escape');
+      assert.equal(dom.getById('product-modal-container'), null);
+      assert.equal(header.hasAttribute('inert'), false);
+      assert.ok(
+        dom.doc.activeElement === heartBtn,
+        'Focus fallback must prefer visible #wishlist-drawer-btn over #mobile-menu-btn'
+      );
+    } finally {
+      await dom.cleanup();
+    }
   });
 });
 

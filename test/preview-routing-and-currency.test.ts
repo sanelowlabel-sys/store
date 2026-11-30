@@ -329,24 +329,30 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     assert.equal(activeDisplayImage, 'https://cdn.shopify.com/default-sweatshirt.jpg');
   });
 
-  it('12. Mobile responsive layout math: 320, 375, 390, and 430px viewports have 0 horizontal overflow', () => {
-    // Viewport widths to test
-    const viewports = [320, 375, 390, 430];
-
-    // Padding specs on mobile: px-4 (16px left + 16px right = 32px total horizontal padding)
-    const mobilePadding = 32;
+  it('12. Mobile and tablet responsive layout math: 320, 360, 375, 390, 430, 768, and 1024px viewports have 0 horizontal overflow', () => {
+    // Viewport widths to test (explicitly including < 380px widths where header heart remains visible)
+    const viewports = [320, 360, 375, 390, 430, 768, 1024];
 
     for (const vw of viewports) {
+      const mobilePadding = 32;
       const containerWidth = vw - mobilePadding;
 
-      // 1. Navbar mobile action cluster width
-      // Action icons: 3 buttons * 36px + 2 gaps * 4px = 108px + 8px = 116px.
-      // Brand logo: ~130px.
-      // Total Navbar items: 130 + 116 + 16px padding = 262px <= vw (320px)
-      const navbarEstimatedWidth = 262;
+      // 1. Navbar collapsed action cluster width (< xl):
+      // Main header horizontal padding: px-3 (24px) < 640px, sm:px-6 (48px) 640..1023px, lg:px-8 (64px) >= 1024px
+      const headerPadding = vw >= 1024 ? 64 : vw >= 640 ? 48 : 24;
+      const headerContentWidth = vw - headerPadding;
+      const hamburgerWidth = 44; // min-w-[44px] min-h-[44px]
+      const leftGap = vw >= 640 ? 10 : vw >= 360 ? 8 : 6;
+      const logoWidth = vw >= 640 ? 56 : 52; // p-1 + w-11 sm:w-12
+      const leftGroupWidth = hamburgerWidth + leftGap + logoWidth;
+      const outerGap = vw >= 640 ? 16 : vw >= 360 ? 8 : 6;
+      // Right cluster always includes visible #wishlist-drawer-btn (44px) immediately before #cart-drawer-btn
+      const rightClusterWidth =
+        vw >= 768 ? 523 : vw >= 640 ? 351 : vw >= 360 ? 162 : 158;
+      const navbarEstimatedWidth = leftGroupWidth + outerGap + rightClusterWidth;
       assert.ok(
-        navbarEstimatedWidth <= vw,
-        `Navbar unconstrained width ${navbarEstimatedWidth}px must fit in viewport ${vw}px`
+        navbarEstimatedWidth <= headerContentWidth,
+        `Navbar width ${navbarEstimatedWidth}px must fit in headerContentWidth ${headerContentWidth}px at viewport ${vw}px`
       );
 
       // 2. Quantity & Add to Bag row:
@@ -555,6 +561,7 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
       430,  // iPhone 14/15/16 Pro Max
       390,  // iPhone 12/13/14
       375,  // iPhone SE / 8
+      360,  // Compact Android / below 380px
       320,  // Ultra-narrow 320px
     ];
 
@@ -577,17 +584,17 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
       } else {
         // < 1280px: Desktop nav is collapsed into hamburger menu (xl:hidden)
         // Mobile/tablet logo sits immediately right of hamburger in the same left-aligned group
-        const hamburgerWidth = 40; // p-2 + w-6
-        const groupGap = width >= 640 ? 10 : 8; // gap-2 sm:gap-2.5
+        const hamburgerWidth = 44; // min-w-[44px] min-h-[44px]
+        const groupGap = width >= 640 ? 10 : width >= 360 ? 8 : 6; // gap-1.5 min-[360px]:gap-2 sm:gap-2.5
         const logoWidth = width >= 640 ? 56 : 52; // p-1 + w-11 sm:w-12
         const leftGroupWidth = hamburgerWidth + groupGap + logoWidth;
 
         // Action cluster on right:
-        // On tablet (>= 768px): Currency + Search + Account (with text) + Wishlist + Cart
-        // On sm (>= 640px): Currency + Search + Account (icon) + Wishlist + Cart
-        // On mobile (< 640px): Search + Wishlist (>=380px) + Cart
-        const actionClusterWidth = width >= 768 ? 360 : width >= 640 ? 290 : width >= 380 ? 140 : 108;
-        const barGap = width >= 640 ? 16 : 8;
+        // On tablet (>= 768px): Currency + Search + Account (with text) + Wishlist + Cart (~523px)
+        // On sm (640..767px): Currency + Search + Account (icon) + Wishlist + Cart (~351px)
+        // On mobile (< 640px): Search (44) + Wishlist (44, always visible) + Cart (62) + compact gaps
+        const actionClusterWidth = width >= 768 ? 523 : width >= 640 ? 351 : width >= 360 ? 162 : 158;
+        const barGap = width >= 640 ? 16 : width >= 360 ? 8 : 6;
 
         assert.ok(
           leftGroupWidth + barGap + actionClusterWidth <= contentWidth,
@@ -1555,12 +1562,12 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     // Same left-aligned flex group contains #mobile-menu-btn immediately followed by #navbar-brand-logo
     assert.match(
       html,
-      /<div class="flex items-center gap-2 sm:gap-2\.5 xl:gap-0 shrink-0 z-10">\s*<button id="mobile-menu-btn"[^>]*aria-label="Toggle menu"[^>]*>.*?<\/button>\s*<a[^>]*id="navbar-brand-logo"[^>]*aria-label="Sanelow Store Home"[^>]*>/,
+      /<div class="flex items-center gap-1\.5 min-\[360px\]:gap-2 sm:gap-2\.5 xl:gap-0 shrink-0 z-10">\s*<button id="mobile-menu-btn"[^>]*aria-label="Toggle menu"[^>]*>.*?<\/button>\s*<a[^>]*id="navbar-brand-logo"[^>]*aria-label="Sanelow Store Home"[^>]*>/,
       'Navbar must place #navbar-brand-logo immediately after #mobile-menu-btn in the same left-aligned group'
     );
 
-    // Preserve hamburger visibility rule, logo image/size/link, right actions, and expanded desktop nav
-    assert.ok(html.includes('xl:hidden p-2'), 'Hamburger button must remain hidden on xl+ desktop viewports');
+    // Preserve hamburger visibility rule, touch-target sizing, logo image/size/link, right actions, and expanded desktop nav
+    assert.match(html, /id="mobile-menu-btn"[^>]*class="[^"]*xl:hidden[^"]*min-w-\[44px\] min-h-\[44px\][^"]*p-2/);
     assert.ok(html.includes('href="/" id="navbar-brand-logo"') || html.includes('id="navbar-brand-logo"'));
     assert.ok(html.includes('src="/sanelow-logo.jpg"'));
     assert.ok(html.includes('alt="Sanelow Store Logo"'));
@@ -1798,5 +1805,75 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     const cartDrawerSource = fs.readFileSync(path.resolve('src/components/CartDrawer.tsx'), 'utf-8');
     assert.ok(!cartDrawerSource.includes('totalAmount - subtotalAmount'));
     assert.ok(!cartDrawerSource.includes('parseFloat(cart.cost'));
+  });
+
+  it('42. Navbar keeps a single #wishlist-drawer-btn visible beside #cart-drawer-btn below 380px with compact touch targets, badge bounds, and focus styles', () => {
+    const renderNav = (wishlistCount: number) =>
+      renderToStaticMarkup(
+        React.createElement(Navbar, {
+          currentCategory: 'all',
+          onSelectCategory: () => {},
+          currency: 'USD',
+          onSelectCurrency: () => {},
+          cartCount: 2,
+          cartTotalAmount: 90,
+          wishlistCount,
+          onOpenCart: () => {},
+          onOpenWishlist: () => {},
+          onOpenTrackOrder: () => {},
+          onOpenCustomerPortal: () => {},
+          onNavigateAccount: () => {},
+          searchQuery: '',
+          onSearchChange: () => {},
+          onNavigateGallery: () => {},
+        })
+      );
+
+    const htmlWithSaved = renderNav(3);
+    const htmlEmpty = renderNav(0);
+
+    // Exactly one #wishlist-drawer-btn in the header, no duplicate heart button
+    const wishlistBtnMatches = htmlWithSaved.match(/id="wishlist-drawer-btn"/g) || [];
+    assert.equal(wishlistBtnMatches.length, 1, 'Navbar must contain exactly one #wishlist-drawer-btn');
+
+    // Never hidden below 380px or at any mobile/tablet width; retains aria-label & 44px touch target & focus-visible ring
+    const wishlistBtnTagMatch = htmlWithSaved.match(/<button id="wishlist-drawer-btn"[^>]*>/);
+    assert.ok(wishlistBtnTagMatch, 'Must render #wishlist-drawer-btn button');
+    const wishlistBtnTag = wishlistBtnTagMatch[0];
+    assert.ok(!wishlistBtnTag.includes('hidden'), 'Header heart button must never use hidden classes at mobile/tablet widths');
+    assert.ok(!wishlistBtnTag.includes('min-[380px]:flex'), 'Old >=380px breakpoint restriction must be removed');
+    assert.ok(wishlistBtnTag.includes('aria-label="View Wishlist"'));
+    assert.ok(wishlistBtnTag.includes('min-w-[44px] min-h-[44px]'));
+    assert.ok(wishlistBtnTag.includes('focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600'));
+
+    // Immediately beside #cart-drawer-btn in the right action cluster (no intervening element between them)
+    assert.match(
+      htmlWithSaved,
+      /<button id="wishlist-drawer-btn"[\s\S]*?<\/button>\s*<button id="cart-drawer-btn"/,
+      '#wishlist-drawer-btn must sit immediately before #cart-drawer-btn in the right cluster'
+    );
+
+    // Compact badge inside button bounds on mobile/tablet so it does not collide with #cart-drawer-btn
+    assert.match(
+      htmlWithSaved,
+      /<button id="wishlist-drawer-btn"[\s\S]*?<span class="absolute top-0\.5 right-0\.5 xl:-top-1 xl:-right-1 w-4 h-4 rounded-full bg-red-600[^>]*>3<\/span><\/button>/
+    );
+    assert.doesNotMatch(
+      htmlEmpty,
+      /<button id="wishlist-drawer-btn"[\s\S]*?<span[^>]*rounded-full bg-red-600/,
+      'Badge must not render when wishlistCount is 0'
+    );
+
+    // Search, hamburger, logo, cart, and desktop nav remain intact with usable targets and focus styling
+    assert.match(
+      htmlWithSaved,
+      /<button id="search-toggle-btn"[^>]*min-w-\[44px\] min-h-\[44px\][^>]*focus-visible:ring-2/
+    );
+    assert.match(
+      htmlWithSaved,
+      /<button id="cart-drawer-btn"[^>]*min-h-\[44px\][^>]*shrink-0/
+    );
+    assert.ok(htmlWithSaved.includes('id="navbar-brand-logo"'));
+    assert.ok(htmlWithSaved.includes('aria-label="Merchandise Categories"'));
   });
 });
