@@ -8,9 +8,15 @@ import {
   ShieldCheck,
   Truck,
   AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { Product, ShopifyVariant, ProductColor } from '../types';
 import { formatPrice } from '../lib/shopify';
+import {
+  ADD_TO_BAG_ERROR_MESSAGE,
+  isConfirmedAddToCartResult,
+  type AddToCartResult,
+} from '../lib/checkout-prep';
 import {
   acquireOverlayRestrictions,
   findClosestDialog,
@@ -31,7 +37,12 @@ interface ProductModalProps {
   currency?: string;
   isWishlisted: boolean;
   onToggleWishlist: (product: Product) => void;
-  onAddToCart: (product: Product, variant: ShopifyVariant, quantity: number) => void;
+  onAddToCart: (
+    product: Product,
+    variant: ShopifyVariant,
+    quantity: number
+  ) => AddToCartResult | Promise<AddToCartResult>;
+  isAddToCartPending?: boolean;
   onClose: () => void;
   fallbackFocusTarget?: FallbackFocusTarget;
 }
@@ -42,6 +53,7 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   isWishlisted,
   onToggleWishlist,
   onAddToCart,
+  isAddToCartPending = false,
   onClose,
   fallbackFocusTarget,
 }) => {
@@ -56,7 +68,9 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     product && product.colors && product.colors.length > 0 ? product.colors[0] : undefined
   );
   const [quantity, setQuantity] = useState<number>(1);
+  const [pendingAddCount, setPendingAddCount] = useState(0);
   const [isAdded, setIsAdded] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
 
   const overlayRef = useRef<HTMLDivElement | null>(null);
   const modalRef = useRef<HTMLDivElement | null>(null);
@@ -67,9 +81,24 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     fallbackFocusTargetRef.current = fallbackFocusTarget;
   }
 
+  const isMountedRef = useRef(true);
+  const isOpenRef = useRef(Boolean(product));
+  const localInFlightCountRef = useRef(0);
+  const externalPendingRef = useRef(Boolean(isAddToCartPending));
+  externalPendingRef.current = Boolean(isAddToCartPending);
+  const feedbackEpochRef = useRef(0);
   const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const onCloseRef = useRef(onClose);
   onCloseRef.current = onClose;
+
+  const isAdding = Boolean(isAddToCartPending) || pendingAddCount > 0;
+
+  const clearAddedTimer = useCallback(() => {
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+      addedTimerRef.current = null;
+    }
+  }, []);
 
   const handleClose = useCallback(() => {
     onCloseRef.current();
@@ -85,17 +114,17 @@ export const ProductModal: React.FC<ProductModalProps> = ({
     );
     setQuantity(1);
     setIsAdded(false);
+    setAddError(null);
   }
 
-  // Clear pending "Added" confirmation timer on unmount or product change
   useEffect(() => {
+    isMountedRef.current = true;
     return () => {
-      if (addedTimerRef.current) {
-        clearTimeout(addedTimerRef.current);
-        addedTimerRef.current = null;
-      }
+      isMountedRef.current = false;
+      feedbackEpochRef.current += 1;
+      clearAddedTimer();
     };
-  }, [productId]);
+  }, [clearAddedTimer]);
 
   // Map chosen options to the exact Shopify variant
   const productVariants = product?.variants;
@@ -135,6 +164,28 @@ export const ProductModal: React.FC<ProductModalProps> = ({
   }, [product, selectedVariant?.id, selectedVariant?.image?.url, productImages]);
 
   const isOpen = Boolean(product);
+  const selectionKey = product
+    ? `${product.id}::open::${selectedVariant?.id ?? ''}::${selectedSize}::${selectedColor?.name ?? ''}::${quantity}`
+    : 'closed';
+  const [trackedSelectionKey, setTrackedSelectionKey] = useState<string>(selectionKey);
+  const activeSelectionKeyRef = useRef<string>(selectionKey);
+
+  // Closing/reopening or changing selection clears stale feedback without releasing pending-operation ownership.
+  if (selectionKey !== trackedSelectionKey) {
+    setTrackedSelectionKey(selectionKey);
+    setIsAdded(false);
+    setAddError(null);
+  }
+
+  useEffect(() => {
+    isOpenRef.current = isOpen;
+    activeSelectionKeyRef.current = selectionKey;
+    feedbackEpochRef.current += 1;
+    clearAddedTimer();
+    return () => {
+      clearAddedTimer();
+    };
+  }, [isOpen, selectionKey, clearAddedTimer]);
 
   // Modal dialog focus management, scoped Escape, Tab containment, and background isolation
   useEffect(() => {
@@ -360,17 +411,72 @@ export const ProductModal: React.FC<ProductModalProps> = ({
 
   const totalAmount = unitPrice * quantity;
 
-  const handleAdd = () => {
-    if (!selectedVariant || !isAvailable) return;
-    onAddToCart(product, selectedVariant, quantity);
-    setIsAdded(true);
-    if (addedTimerRef.current) {
-      clearTimeout(addedTimerRef.current);
+  const handleAdd = async () => {
+    if (
+      !selectedVariant ||
+      !isAvailable ||
+      localInFlightCountRef.current > 0 ||
+      externalPendingRef.current
+    ) {
+      return;
     }
-    addedTimerRef.current = setTimeout(() => {
+
+    const capturedProduct = product;
+    const capturedVariant = selectedVariant;
+    const capturedQuantity = quantity;
+    const capturedSelectionKey = selectionKey;
+    const capturedFeedbackEpoch = feedbackEpochRef.current;
+
+    localInFlightCountRef.current += 1;
+    clearAddedTimer();
+    setPendingAddCount((count) => count + 1);
+    setIsAdded(false);
+    setAddError(null);
+
+    let confirmed = false;
+    try {
+      const result = await onAddToCart(capturedProduct, capturedVariant, capturedQuantity);
+      confirmed = isConfirmedAddToCartResult(result);
+    } catch {
+      confirmed = false;
+    } finally {
+      localInFlightCountRef.current = Math.max(0, localInFlightCountRef.current - 1);
+      if (isMountedRef.current) {
+        setPendingAddCount((count) => Math.max(0, count - 1));
+      }
+    }
+
+    if (!isMountedRef.current || !isOpenRef.current) {
+      return;
+    }
+
+    const selectionMatches =
+      feedbackEpochRef.current === capturedFeedbackEpoch &&
+      activeSelectionKeyRef.current === capturedSelectionKey;
+
+    if (!selectionMatches) {
+      return;
+    }
+
+    if (confirmed) {
+      setIsAdded(true);
+      setAddError(null);
+      addedTimerRef.current = setTimeout(() => {
+        if (
+          !isMountedRef.current ||
+          !isOpenRef.current ||
+          feedbackEpochRef.current !== capturedFeedbackEpoch ||
+          activeSelectionKeyRef.current !== capturedSelectionKey
+        ) {
+          return;
+        }
+        addedTimerRef.current = null;
+        setIsAdded(false);
+      }, 2000);
+    } else {
       setIsAdded(false);
-      addedTimerRef.current = null;
-    }, 2000);
+      setAddError(ADD_TO_BAG_ERROR_MESSAGE);
+    }
   };
 
   return (
@@ -649,21 +755,30 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                     id="modal-add-to-cart-btn"
                     type="button"
                     onClick={handleAdd}
-                    disabled={!isAvailable}
-                    className={`flex-1 py-4 px-6 rounded-xl text-sm font-semibold uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none ${
+                    disabled={!isAvailable || isAdding}
+                    aria-busy={isAdding || undefined}
+                    aria-describedby={addError ? 'product-modal-add-error' : undefined}
+                    className={`flex-1 py-4 px-6 rounded-xl text-sm font-semibold uppercase tracking-wider transition-all flex items-center justify-center gap-2 shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none ${
                       !isAvailable
                         ? 'bg-slate-100 text-[#64748b] border border-[#e2e8f0] cursor-not-allowed'
+                        : isAdding
+                        ? 'bg-red-600/85 text-white cursor-not-allowed'
                         : isAdded
-                        ? 'bg-emerald-600 text-white'
-                        : 'bg-red-600 hover:bg-[#b91c1c] text-white'
+                        ? 'bg-emerald-600 text-white cursor-pointer'
+                        : 'bg-red-600 hover:bg-[#b91c1c] text-white cursor-pointer'
                     }`}
                   >
                     {!isAvailable ? (
                       <span>Unavailable</span>
+                    ) : isAdding ? (
+                      <>
+                        <Loader2 className="w-5 h-5 animate-spin motion-reduce:animate-none" />
+                        <span>Adding…</span>
+                      </>
                     ) : isAdded ? (
                       <>
                         <Check className="w-5 h-5" />
-                        <span>Added To Your Bag!</span>
+                        <span>Added to Bag</span>
                       </>
                     ) : (
                       <>
@@ -688,6 +803,18 @@ export const ProductModal: React.FC<ProductModalProps> = ({
                     <Heart className={`w-5 h-5 ${isWishlisted ? 'fill-current text-white' : ''}`} />
                   </button>
                 </div>
+
+                {addError && (
+                  <div
+                    id="product-modal-add-error"
+                    role="alert"
+                    aria-live="assertive"
+                    className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium flex items-center gap-2"
+                  >
+                    <AlertCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                    <span>{addError}</span>
+                  </div>
+                )}
 
                 {/* Merch Brand Note */}
                 <div className="p-3 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center gap-2 text-xs text-[#64748b] font-mono shadow-xs">

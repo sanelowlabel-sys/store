@@ -1,4 +1,4 @@
-import React, { useState, useMemo, useEffect } from 'react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
 import {
   Heart,
   ShoppingBag,
@@ -7,16 +7,27 @@ import {
   ShieldCheck,
   Truck,
   AlertCircle,
+  Loader2,
 } from 'lucide-react';
 import { Product, ShopifyVariant, ProductColor } from '../types';
 import { formatPrice } from '../lib/shopify';
+import {
+  ADD_TO_BAG_ERROR_MESSAGE,
+  isConfirmedAddToCartResult,
+  type AddToCartResult,
+} from '../lib/checkout-prep';
 
 interface ProductPageProps {
   product: Product;
   currency: string;
   isWishlisted: boolean;
   onToggleWishlist: (product: Product) => void;
-  onAddToCart: (product: Product, variant: ShopifyVariant, quantity: number) => void;
+  onAddToCart: (
+    product: Product,
+    variant: ShopifyVariant,
+    quantity: number
+  ) => AddToCartResult | Promise<AddToCartResult>;
+  isAddToCartPending?: boolean;
   onBackToCatalogue: () => void;
   onRetryVariants?: () => void;
 }
@@ -27,9 +38,11 @@ export const ProductPage: React.FC<ProductPageProps> = ({
   isWishlisted,
   onToggleWishlist,
   onAddToCart,
+  isAddToCartPending = false,
   onBackToCatalogue,
   onRetryVariants,
 }) => {
+  const [trackedProductId, setTrackedProductId] = useState<string>(product.id);
   const [selectedImageIndex, setSelectedImageIndex] = useState(0);
   const [userSelectedImage, setUserSelectedImage] = useState<string | null>(null);
   const [selectedSize, setSelectedSize] = useState<string>(
@@ -39,7 +52,22 @@ export const ProductPage: React.FC<ProductPageProps> = ({
     product.colors && product.colors.length > 0 ? product.colors[0] : undefined
   );
   const [quantity, setQuantity] = useState(1);
+  const [pendingAddCount, setPendingAddCount] = useState(0);
   const [isAddedRecently, setIsAddedRecently] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
+
+  if (product.id !== trackedProductId) {
+    setTrackedProductId(product.id);
+    setSelectedImageIndex(0);
+    setUserSelectedImage(null);
+    setSelectedSize(product.sizes.length > 0 ? product.sizes[0] : '');
+    setSelectedColor(
+      product.colors && product.colors.length > 0 ? product.colors[0] : undefined
+    );
+    setQuantity(1);
+    setIsAddedRecently(false);
+    setAddError(null);
+  }
 
   // Scroll to top-left on page mount to prevent any retained horizontal scroll offset
   useEffect(() => {
@@ -80,6 +108,51 @@ export const ProductPage: React.FC<ProductPageProps> = ({
     }
   }, [selectedVariant?.id, selectedVariant?.image?.url, product.images]);
 
+  const selectionKey = `${product.id}::${selectedVariant?.id ?? ''}::${selectedSize}::${selectedColor?.name ?? ''}::${quantity}`;
+  const [trackedSelectionKey, setTrackedSelectionKey] = useState<string>(selectionKey);
+
+  // Changing selection invalidates stale confirmation/error feedback without releasing pending-operation ownership.
+  if (selectionKey !== trackedSelectionKey) {
+    setTrackedSelectionKey(selectionKey);
+    setIsAddedRecently(false);
+    setAddError(null);
+  }
+
+  const isMountedRef = useRef(true);
+  const localInFlightCountRef = useRef(0);
+  const externalPendingRef = useRef(Boolean(isAddToCartPending));
+  externalPendingRef.current = Boolean(isAddToCartPending);
+  const feedbackEpochRef = useRef(0);
+  const activeSelectionKeyRef = useRef(selectionKey);
+  const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const isAdding = Boolean(isAddToCartPending) || pendingAddCount > 0;
+
+  const clearAddedTimer = useCallback(() => {
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+      addedTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      feedbackEpochRef.current += 1;
+      clearAddedTimer();
+    };
+  }, [clearAddedTimer]);
+
+  useEffect(() => {
+    activeSelectionKeyRef.current = selectionKey;
+    feedbackEpochRef.current += 1;
+    clearAddedTimer();
+    return () => {
+      clearAddedTimer();
+    };
+  }, [selectionKey, clearAddedTimer]);
+
   const isVariantAvailable = selectedVariant ? selectedVariant.availableForSale : product.availableForSale;
 
   const currentPriceAmount = selectedVariant
@@ -97,11 +170,71 @@ export const ProductPage: React.FC<ProductPageProps> = ({
     ? Math.round(((comparePriceAmount! - currentPriceAmount) / comparePriceAmount!) * 100)
     : 0;
 
-  const handleAdd = () => {
-    if (!selectedVariant || !isVariantAvailable) return;
-    onAddToCart(product, selectedVariant, quantity);
-    setIsAddedRecently(true);
-    setTimeout(() => setIsAddedRecently(false), 2000);
+  const handleAdd = async () => {
+    if (
+      !selectedVariant ||
+      !isVariantAvailable ||
+      localInFlightCountRef.current > 0 ||
+      externalPendingRef.current
+    ) {
+      return;
+    }
+
+    const capturedProduct = product;
+    const capturedVariant = selectedVariant;
+    const capturedQuantity = quantity;
+    const capturedSelectionKey = selectionKey;
+    const capturedFeedbackEpoch = feedbackEpochRef.current;
+
+    localInFlightCountRef.current += 1;
+    clearAddedTimer();
+    setPendingAddCount((count) => count + 1);
+    setIsAddedRecently(false);
+    setAddError(null);
+
+    let confirmed = false;
+    try {
+      const result = await onAddToCart(capturedProduct, capturedVariant, capturedQuantity);
+      confirmed = isConfirmedAddToCartResult(result);
+    } catch {
+      confirmed = false;
+    } finally {
+      localInFlightCountRef.current = Math.max(0, localInFlightCountRef.current - 1);
+      if (isMountedRef.current) {
+        setPendingAddCount((count) => Math.max(0, count - 1));
+      }
+    }
+
+    if (!isMountedRef.current) {
+      return;
+    }
+
+    const selectionMatches =
+      feedbackEpochRef.current === capturedFeedbackEpoch &&
+      activeSelectionKeyRef.current === capturedSelectionKey;
+
+    if (!selectionMatches) {
+      return;
+    }
+
+    if (confirmed) {
+      setIsAddedRecently(true);
+      setAddError(null);
+      addedTimerRef.current = setTimeout(() => {
+        if (
+          !isMountedRef.current ||
+          feedbackEpochRef.current !== capturedFeedbackEpoch ||
+          activeSelectionKeyRef.current !== capturedSelectionKey
+        ) {
+          return;
+        }
+        addedTimerRef.current = null;
+        setIsAddedRecently(false);
+      }, 2000);
+    } else {
+      setIsAddedRecently(false);
+      setAddError(ADD_TO_BAG_ERROR_MESSAGE);
+    }
   };
 
   // Deduplicate gallery images so identical URLs never cause repeat thumbnails
@@ -435,24 +568,34 @@ export const ProductPage: React.FC<ProductPageProps> = ({
                 </div>
 
                 <button
+                  id="product-page-add-to-cart-btn"
                   type="button"
                   onClick={handleAdd}
-                  disabled={!isVariantAvailable}
-                  className={`flex-1 min-w-0 min-h-[44px] py-3.5 px-3 sm:px-6 rounded-xl font-semibold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none touch-manipulation ${
+                  disabled={!isVariantAvailable || isAdding}
+                  aria-busy={isAdding || undefined}
+                  aria-describedby={addError ? 'product-page-add-error' : undefined}
+                  className={`flex-1 min-w-0 min-h-[44px] py-3.5 px-3 sm:px-6 rounded-xl font-semibold text-xs uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none touch-manipulation ${
                     !isVariantAvailable
                       ? 'bg-slate-100 text-[#64748b] border border-[#e2e8f0] cursor-not-allowed shadow-none'
+                      : isAdding
+                      ? 'bg-red-600/85 text-white cursor-not-allowed'
                       : isAddedRecently
-                      ? 'bg-emerald-600 text-white'
-                      : 'bg-red-600 hover:bg-[#b91c1c] text-white'
+                      ? 'bg-emerald-600 text-white cursor-pointer'
+                      : 'bg-red-600 hover:bg-[#b91c1c] text-white cursor-pointer'
                   }`}
                 >
-                  {isAddedRecently ? (
+                  {!isVariantAvailable ? (
+                    <span>Unavailable</span>
+                  ) : isAdding ? (
+                    <>
+                      <Loader2 className="w-4 h-4 shrink-0 animate-spin motion-reduce:animate-none" />
+                      <span>Adding…</span>
+                    </>
+                  ) : isAddedRecently ? (
                     <>
                       <Check className="w-4 h-4 stroke-[3]" />
                       <span>Added to Bag</span>
                     </>
-                  ) : !isVariantAvailable ? (
-                    <span>Unavailable</span>
                   ) : (
                     <>
                       <ShoppingBag className="w-4 h-4 shrink-0" />
@@ -461,6 +604,17 @@ export const ProductPage: React.FC<ProductPageProps> = ({
                   )}
                 </button>
               </div>
+              {addError && (
+                <div
+                  id="product-page-add-error"
+                  role="alert"
+                  aria-live="assertive"
+                  className="p-3 rounded-xl bg-red-50 border border-red-200 text-xs text-red-800 font-medium flex items-center gap-2"
+                >
+                  <AlertCircle className="w-4 h-4 text-red-600 shrink-0" aria-hidden="true" />
+                  <span>{addError}</span>
+                </div>
+              )}
             </div>
 
             {/* Product Specifications / Features (Only from catalogue data) */}
