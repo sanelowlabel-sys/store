@@ -3,8 +3,11 @@ import assert from 'node:assert/strict';
 import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
+import { CartDrawer } from '../src/components/CartDrawer';
+import { CustomerPortalModal } from '../src/components/CustomerPortalModal';
 import { ProductModal } from '../src/components/ProductModal';
 import { ProductPage } from '../src/components/ProductPage';
+import { WishlistDrawer } from '../src/components/WishlistDrawer';
 import {
   ADD_TO_BAG_ERROR_MESSAGE,
   createStoreCartCheckoutCoordinator,
@@ -1578,6 +1581,465 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         });
 
         assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+
+  it('6. ProductModal View bag button shows ONLY while Added to Bag confirmation is active, hides on timeout/selection/failure, triggers no second add, and leaves ProductPage unchanged', async () => {
+    const product = makeProduct();
+
+    // A: Confirmed-only visibility, timeout hide, selection-change resets, failed/unconfirmed/stale exclusion, and no second add on click
+    {
+      let nextOutcome: () => Promise<AddToCartResult> = async () => ({
+        success: true,
+        cart: makeCart(),
+      });
+      let addCalls = 0;
+      let viewBagCalls = 0;
+
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductModal, {
+            product,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onAddToCart: () => {
+              addCalls += 1;
+              return nextOutcome();
+            },
+            onViewBag: () => {
+              viewBagCalls += 1;
+            },
+            onClose: () => {},
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const addBtn = dom.getById('modal-add-to-cart-btn')!;
+
+        // 1. Not visible initially
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+
+        // 2. Not visible while pending
+        const deferredPending = createDeferred<AddToCartResult>();
+        nextOutcome = () => deferredPending.promise;
+        await dom.click(addBtn);
+        assert.equal(addCalls, 1);
+        assert.ok(addBtn.textContent.includes('Adding…'));
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+
+        // 3. Visible on confirmed resolution; clicking View bag triggers NO second add
+        await React.act(async () => {
+          deferredPending.resolve({ success: true, cart: makeCart() });
+          await deferredPending.promise;
+        });
+        assert.ok(addBtn.textContent.includes('Added to Bag'));
+        const viewBagBtn = dom.getById('modal-view-bag-btn')!;
+        assert.ok(viewBagBtn);
+        assert.equal(viewBagBtn.textContent.trim(), 'View bag');
+
+        await dom.click(viewBagBtn);
+        assert.equal(viewBagCalls, 1);
+        assert.equal(addCalls, 1, 'Clicking View bag must not trigger another addToCart');
+
+        // 4. Hides automatically when confirmation timeout expires
+        await dom.runConfirmationTimers();
+        assert.equal(addBtn.textContent.includes('Added to Bag'), false);
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+
+        // 5. Re-confirm, then change variant/size -> View bag hides immediately
+        nextOutcome = async () => ({ success: true, cart: makeCart() });
+        await dom.click(addBtn);
+        assert.ok(dom.getById('modal-view-bag-btn'));
+        await dom.click(dom.getButtonsByText('XL')[0]);
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+
+        // 6. Re-confirm on XL, then change quantity -> View bag hides immediately
+        await dom.click(addBtn);
+        assert.ok(dom.getById('modal-view-bag-btn'));
+        await dom.click(dom.getButtonsByText('+')[0]);
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+
+        // 7. Failed, rejected, and unconfirmed additions never show View bag
+        for (const badOutcome of [
+          async (): Promise<AddToCartResult> => ({ success: false }),
+          async (): Promise<AddToCartResult> => null,
+          async (): Promise<AddToCartResult> => undefined,
+          async (): Promise<AddToCartResult> => {
+            throw new Error('Add failed');
+          },
+        ]) {
+          nextOutcome = badOutcome;
+          await dom.click(addBtn);
+          assert.equal(dom.getById('modal-view-bag-btn'), null);
+        }
+
+        // 8. Stale attempt: start deferred add, switch variant/qty before settlement, resolve -> View bag NOT shown
+        const deferredStale = createDeferred<AddToCartResult>();
+        nextOutcome = () => deferredStale.promise;
+        await dom.click(addBtn);
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+        await dom.click(dom.getButtonsByText('M')[0]);
+        await dom.click(
+          findElements(dom.doc.body, (el) => el.getAttribute('aria-label') === 'Select colour Obsidian Black')[0]
+        );
+        await React.act(async () => {
+          deferredStale.resolve({ success: true, cart: makeCart() });
+          await deferredStale.promise;
+        });
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // B: Verify ProductPage is unchanged (no View bag button/prop) and App.tsx wires handleViewBagFromModal safely
+    const productPageSource = fs.readFileSync(path.resolve('src/components/ProductPage.tsx'), 'utf-8');
+    assert.equal(productPageSource.includes('View bag'), false);
+    assert.equal(productPageSource.includes('onViewBag'), false);
+
+    const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
+    assert.ok(appSource.includes('onViewBag={handleViewBagFromModal}'));
+    assert.ok(appSource.includes('fallbackFocusTarget={getCartFallbackFocusTarget}'));
+  });
+
+  it('7. ProductModal -> View bag -> CartDrawer transition preserves focus, header restoration, and background restriction ownership without bouncing or creating/replacing carts', async () => {
+    const product = makeProduct();
+    const existingCart = makeCart({ totalQuantity: 1 });
+    const updatedCart = makeCart({ totalQuantity: 2 });
+
+    // A: Full flow WishlistDrawer -> View & Add -> ProductModal -> Add to Bag -> View bag -> CartDrawer -> Escape / Close
+    {
+      let addLinesCalls = 0;
+      let getOrCreateCalls = 0;
+      let fetchCartCalls = 0;
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => {
+          fetchCartCalls += 1;
+          return updatedCart;
+        },
+        getOrCreateCart: async () => {
+          getOrCreateCalls += 1;
+          return existingCart;
+        },
+        addLines: async () => {
+          addLinesCalls += 1;
+          return { cart: updatedCart, userErrors: [] };
+        },
+        updateLine: async () => ({ cart: updatedCart }),
+        removeLine: async () => ({ cart: updatedCart }),
+        applyDiscount: async () => ({ cart: updatedCart }),
+        initialCart: existingCart,
+      });
+
+      function TransitionHost() {
+        const [cartState, setCartState] = React.useState(() => coord.getState());
+        const [isWishlistOpen, setIsWishlistOpen] = React.useState(false);
+        const [selectedProduct, setSelectedProduct] = React.useState<Product | null>(null);
+        const [modalSource, setModalSource] = React.useState<'wishlist-drawer' | null>(null);
+        const [isCartOpen, setIsCartOpen] = React.useState(false);
+
+        React.useEffect(() => coord.subscribe(setCartState), []);
+
+        const getWishlistFallback = React.useCallback(
+          () => [
+            document.getElementById('wishlist-drawer-btn'),
+            document.getElementById('mobile-menu-btn'),
+          ],
+          []
+        );
+        const getCartFallback = React.useCallback(
+          () => [
+            document.getElementById('cart-drawer-btn'),
+            document.getElementById('mobile-menu-btn'),
+          ],
+          []
+        );
+
+        const handleAddToCart = async (
+          prod: Product,
+          variant: ShopifyVariant,
+          qty: number
+        ): Promise<AddToCartResult> => {
+          const cart = await coord.addToCart({
+            productTitle: prod.title,
+            variantId: variant.id,
+            variantTitle: variant.title,
+            quantity: qty,
+          });
+          return cart ? { success: true, cart } : { success: false };
+        };
+
+        return React.createElement(
+          'div',
+          { id: 'app-shell' },
+          React.createElement(
+            'header',
+            { id: 'site-header' },
+            React.createElement(
+              'button',
+              { id: 'mobile-menu-btn', type: 'button' },
+              'Menu'
+            ),
+            React.createElement(
+              'button',
+              {
+                id: 'wishlist-drawer-btn',
+                type: 'button',
+                onClick: () => setIsWishlistOpen(true),
+              },
+              'Wishlist'
+            ),
+            React.createElement(
+              'button',
+              {
+                id: 'cart-drawer-btn',
+                type: 'button',
+                onClick: () => {
+                  setIsCartOpen(true);
+                  void coord.loadCart();
+                },
+              },
+              'Bag'
+            )
+          ),
+          React.createElement('main', { id: 'site-main' }, 'Catalogue'),
+          React.createElement(WishlistDrawer, {
+            isOpen: isWishlistOpen,
+            onClose: () => setIsWishlistOpen(false),
+            wishlist: [product],
+            currency: 'USD',
+            onRemoveFromWishlist: () => {},
+            onAddToCart: (prod) => {
+              setModalSource('wishlist-drawer');
+              setSelectedProduct(prod);
+            },
+            onQuickView: () => {},
+            fallbackFocusTarget: getWishlistFallback,
+          }),
+          React.createElement(ProductModal, {
+            product: selectedProduct,
+            currency: 'USD',
+            isWishlisted: true,
+            onToggleWishlist: () => {},
+            onAddToCart: handleAddToCart,
+            isAddToCartPending: cartState.isAddPending,
+            onViewBag: () => {
+              setSelectedProduct(null);
+              setModalSource(null);
+              setIsCartOpen(true);
+            },
+            onClose: () => {
+              setSelectedProduct(null);
+              setModalSource(null);
+            },
+            fallbackFocusTarget:
+              modalSource === 'wishlist-drawer' ? getWishlistFallback : undefined,
+          }),
+          React.createElement(CartDrawer, {
+            isOpen: isCartOpen,
+            onClose: () => setIsCartOpen(false),
+            cart: cartState.cart,
+            isLoading: cartState.isLoading,
+            cartMutationEpoch: cartState.mutationEpoch,
+            lastRefreshCommitToken: cartState.lastRefreshCommitToken,
+            getIsMutationPending: () => coord.isMutationPending(),
+            onUpdateQuantity: (id, q) => void coord.updateQuantity(id, q),
+            onRemoveItem: (id) => void coord.removeItem(id),
+            onApplyDiscount: (code) => coord.applyDiscount(code),
+            onBrowseProducts: () => {},
+            onRevalidateCart: (t) => coord.revalidateForCheckout(t),
+            fallbackFocusTarget: getCartFallback,
+          })
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(TransitionHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const headerEl = dom.getById('site-header')!;
+        const mainEl = dom.getById('site-main')!;
+        const wishlistTrigger = dom.getById('wishlist-drawer-btn')!;
+        const cartTrigger = dom.getById('cart-drawer-btn')!;
+        const initialLocationHref = (globalThis as any).window.location.href;
+        dom.doc.body.style.overflow = '';
+
+        // Track every focusin target across transitions to catch any transient bounce to header
+        const focusHistory: string[] = [];
+        dom.doc.addEventListener('focusin', (e: any) => {
+          focusHistory.push(e.target?.id || e.target?.tagName || 'unknown');
+        });
+
+        // 1. Open WishlistDrawer -> View & Add -> ProductModal opens cleanly
+        await dom.click(wishlistTrigger);
+        await dom.click(dom.getButtonsByText('View & Add')[0]);
+        assert.equal(dom.getById('wishlist-drawer-container'), null);
+        assert.ok(dom.getById('product-modal-container'));
+        assert.equal(dom.doc.activeElement, dom.getById('close-product-modal-btn'));
+
+        // 2. Confirmed Add to Bag does NOT auto-open CartDrawer and shows View bag
+        await dom.click(dom.getById('modal-add-to-cart-btn')!);
+        assert.equal(addLinesCalls, 1);
+        assert.equal(dom.getById('cart-drawer-container'), null, 'Add to Bag must not auto-open bag');
+        const viewBagBtn = dom.getById('modal-view-bag-btn')!;
+        assert.ok(viewBagBtn);
+
+        // 3. Activate View bag -> ProductModal closes, CartDrawer opens with focus on close button and NO header bounce
+        focusHistory.length = 0;
+        await dom.click(viewBagBtn);
+
+        assert.equal(dom.getById('product-modal-container'), null);
+        assert.equal(dom.getById('modal-view-bag-btn'), null);
+        assert.ok(dom.getById('cart-drawer-container'));
+        assert.equal(dom.doc.activeElement, dom.getById('close-cart-drawer-btn'));
+        assert.equal(
+          focusHistory.includes('wishlist-drawer-btn'),
+          false,
+          'Focus must not bounce to wishlist header trigger during View bag transition'
+        );
+        assert.equal(
+          focusHistory.includes('mobile-menu-btn'),
+          false,
+          'Focus must not bounce to mobile menu trigger during View bag transition'
+        );
+        assert.equal(
+          focusHistory.includes('cart-drawer-btn'),
+          false,
+          'Focus must move directly to CartDrawer close button without bouncing through header'
+        );
+
+        // Cart identity preserved: no second add, no cart creation/replacement, no checkout navigation
+        assert.equal(addLinesCalls, 1);
+        assert.equal(getOrCreateCalls, 0);
+        assert.equal(fetchCartCalls, 0);
+        assert.equal(coord.getState().cart?.id, existingCart.id);
+        assert.equal((globalThis as any).window.location.href, initialLocationHref);
+
+        // Background restrictions stay cleanly active for CartDrawer
+        assert.equal(headerEl.hasAttribute('inert'), true);
+        assert.equal(headerEl.getAttribute('aria-hidden'), 'true');
+        assert.equal(mainEl.hasAttribute('inert'), true);
+        assert.equal(mainEl.getAttribute('aria-hidden'), 'true');
+        assert.equal(dom.doc.body.style.overflow, 'hidden');
+
+        // 4. Close CartDrawer via Escape -> restrictions fully clear (no leaked ProductModal owner) & focus restores to header bag trigger
+        await dom.pressKey('Escape');
+        assert.equal(dom.getById('cart-drawer-container'), null);
+        assert.equal(headerEl.hasAttribute('inert'), false);
+        assert.equal(headerEl.getAttribute('aria-hidden'), null);
+        assert.equal(mainEl.hasAttribute('inert'), false);
+        assert.equal(mainEl.getAttribute('aria-hidden'), null);
+        assert.equal(dom.doc.body.style.overflow, '');
+        assert.equal(dom.doc.activeElement, cartTrigger);
+        assert.notEqual(dom.doc.activeElement, viewBagBtn);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // B: Underlying CustomerPortalModal stays open beneath ProductModal -> View bag -> CartDrawer -> close CartDrawer restores into active CustomerPortalModal
+    {
+      function PortalTransitionHost() {
+        const [isPortalOpen, setIsPortalOpen] = React.useState(false);
+        const [selectedProduct, setSelectedProduct] = React.useState<Product | null>(null);
+        const [isCartOpen, setIsCartOpen] = React.useState(false);
+
+        return React.createElement(
+          'div',
+          { id: 'portal-shell' },
+          React.createElement(
+            'header',
+            { id: 'portal-header' },
+            React.createElement('button', { id: 'cart-drawer-btn', type: 'button' }, 'Bag'),
+            React.createElement(
+              'button',
+              {
+                id: 'open-portal-btn',
+                type: 'button',
+                onClick: () => setIsPortalOpen(true),
+              },
+              'Portal'
+            )
+          ),
+          React.createElement(CustomerPortalModal, {
+            isOpen: isPortalOpen,
+            onClose: () => setIsPortalOpen(false),
+            savedProducts: [product],
+            currency: 'USD',
+            onAddToCart: (prod) => setSelectedProduct(prod),
+            onRemoveFromWishlist: () => {},
+            customerAccountUrl: '',
+          }),
+          React.createElement(ProductModal, {
+            product: selectedProduct,
+            currency: 'USD',
+            isWishlisted: true,
+            onToggleWishlist: () => {},
+            onAddToCart: async () => ({ success: true, cart: updatedCart }),
+            onViewBag: () => {
+              setSelectedProduct(null);
+              setIsCartOpen(true);
+            },
+            onClose: () => setSelectedProduct(null),
+          }),
+          React.createElement(CartDrawer, {
+            isOpen: isCartOpen,
+            onClose: () => setIsCartOpen(false),
+            cart: updatedCart,
+            isLoading: false,
+            onUpdateQuantity: () => {},
+            onRemoveItem: () => {},
+            onApplyDiscount: async () => ({ success: false }),
+            onBrowseProducts: () => {},
+            fallbackFocusTarget: () => document.getElementById('cart-drawer-btn'),
+          })
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(PortalTransitionHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const portalBtn = dom.getById('open-portal-btn')!;
+        const headerEl = dom.getById('portal-header')!;
+
+        await dom.click(portalBtn);
+        await dom.click(dom.getButtonsByText('Saved Merch')[0]);
+        await dom.click(dom.getButtonsByText('Add')[0]);
+        assert.ok(dom.getById('product-modal-container'));
+
+        await dom.click(dom.getById('modal-add-to-cart-btn')!);
+        await dom.click(dom.getById('modal-view-bag-btn')!);
+
+        assert.equal(dom.getById('product-modal-container'), null);
+        assert.ok(dom.getById('cart-drawer-container'));
+        assert.equal(dom.doc.activeElement, dom.getById('close-cart-drawer-btn'));
+        assert.equal(headerEl.hasAttribute('inert'), true);
+
+        // Close CartDrawer while CustomerPortalModal remains underneath -> restores focus into active CustomerPortalModal and clears CartDrawer's header restriction
+        await dom.click(dom.getById('close-cart-drawer-btn')!);
+        assert.equal(dom.getById('cart-drawer-container'), null);
+        const portalDialog = dom.getByRole('dialog')[0];
+        assert.ok(portalDialog && portalDialog.contains(dom.doc.activeElement));
+        assert.equal(headerEl.hasAttribute('inert'), false);
+
+        // Close remaining CustomerPortalModal
+        const closePortalBtn = findElements(
+          portalDialog,
+          (el) => el.getAttribute('aria-label') === 'Close dialog'
+        )[0];
+        await dom.click(closePortalBtn);
+        assert.equal(dom.getByRole('dialog').length, 0);
       } finally {
         await dom.cleanup();
       }
