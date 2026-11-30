@@ -178,13 +178,13 @@ export const Navbar: React.FC<NavbarProps> = ({
 
       {/* Main Bar: Left-aligned hamburger + logo on collapsed viewports (< xl), right-aligned controls, full nav on xl+ */}
       <div className="max-w-7xl mx-auto px-3 sm:px-6 lg:px-8">
-        <div className="flex items-center justify-between h-18 sm:h-20 gap-2 sm:gap-4 w-full">
+        <div className="flex items-center justify-between h-18 sm:h-20 gap-1.5 min-[360px]:gap-2 sm:gap-4 w-full">
           {/* Left group: Mobile hamburger menu trigger (< xl) immediately followed by brand logo */}
-          <div className="flex items-center gap-2 sm:gap-2.5 xl:gap-0 shrink-0 z-10">
+          <div className="flex items-center gap-1.5 min-[360px]:gap-2 sm:gap-2.5 xl:gap-0 shrink-0 z-10">
             <button
               id="mobile-menu-btn"
               onClick={() => setIsMobileMenuOpen(!isMobileMenuOpen)}
-              className="xl:hidden p-2 text-[#0f172a] hover:text-red-600 rounded-xl hover:bg-[#f8fafc] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 cursor-pointer"
+              className="xl:hidden min-w-[44px] min-h-[44px] flex items-center justify-center p-2 text-[#0f172a] hover:text-red-600 rounded-xl hover:bg-[#f8fafc] transition-colors focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 cursor-pointer"
               aria-label="Toggle menu"
             >
               {isMobileMenuOpen ? <X className="w-6 h-6" /> : <Menu className="w-6 h-6" />}
@@ -258,7 +258,7 @@ export const Navbar: React.FC<NavbarProps> = ({
           </nav>
 
           {/* Col 3 on collapsed (< xl): Action Buttons aligned right; xl:ml-auto on desktop */}
-          <div className="flex items-center justify-end gap-1 sm:gap-2 xl:gap-1.5 2xl:gap-2.5 shrink-0 z-10 xl:ml-auto">
+          <div className="flex items-center justify-end gap-1 min-[360px]:gap-1.5 sm:gap-2 xl:gap-1.5 2xl:gap-2.5 shrink-0 z-10 xl:ml-auto">
             {/* My orders link - preserved on 2xl+, accessible via mobile menu on other viewports */}
             <a
               id="nav-my-orders-link"
@@ -326,7 +326,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               id="search-toggle-btn"
               onClick={() => setIsSearchOpen(!isSearchOpen)}
-              className="p-2 text-[#64748b] hover:text-[#0f172a] rounded-xl hover:bg-[#f8fafc] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
+              className="min-w-[44px] min-h-[44px] xl:min-w-0 xl:min-h-0 flex items-center justify-center p-2 text-[#64748b] hover:text-[#0f172a] rounded-xl hover:bg-[#f8fafc] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
               aria-label="Search store"
             >
               <Search className="w-4 h-4" />
@@ -356,16 +356,16 @@ export const Navbar: React.FC<NavbarProps> = ({
               </span>
             </a>
 
-            {/* Wishlist Button - visible on >= 380px, accessible via mobile menu on narrow viewports */}
+            {/* Wishlist Button - visible across all viewports immediately beside the bag */}
             <button
               id="wishlist-drawer-btn"
               onClick={onOpenWishlist}
-              className="relative hidden min-[380px]:flex p-2 text-[#64748b] hover:text-[#0f172a] rounded-xl hover:bg-[#f8fafc] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
+              className="relative flex items-center justify-center min-w-[44px] min-h-[44px] xl:min-w-0 xl:min-h-0 p-2 text-[#64748b] hover:text-[#0f172a] rounded-xl hover:bg-[#f8fafc] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
               aria-label="View Wishlist"
             >
               <Heart className="w-4 h-4" />
               {wishlistCount > 0 && (
-                <span className="absolute -top-1 -right-1 w-4 h-4 rounded-full bg-red-600 text-[10px] font-bold text-white flex items-center justify-center">
+                <span className="absolute top-0.5 right-0.5 xl:-top-1 xl:-right-1 w-4 h-4 rounded-full bg-red-600 text-[10px] font-bold text-white flex items-center justify-center">
                   {wishlistCount}
                 </span>
               )}
@@ -375,7 +375,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             <button
               id="cart-drawer-btn"
               onClick={onOpenCart}
-              className="flex items-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-1.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold tracking-wide transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
+              className="flex items-center justify-center gap-1.5 sm:gap-2 px-2.5 sm:px-3.5 py-2 sm:py-1.5 min-h-[44px] xl:min-h-0 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold tracking-wide transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none shrink-0"
               aria-label="View Cart"
             >
               <ShoppingBag className="w-4 h-4" />
