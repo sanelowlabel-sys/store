@@ -18,6 +18,7 @@ import {
   validateIdToken,
   validateCsrf,
   setCachedJwksForTest,
+  setCachedDiscoveryForTest,
   getSessionStore,
   setSessionStoreForTest,
   clearInMemorySessionStoreForTest,
@@ -110,6 +111,7 @@ import {
   createCustomerDashboardController,
   executeDashboardLogout,
   executeDashboardResumeSession,
+  resolveLogoutRecoveryCopy,
   guardSignInNavigationClick,
   resolveSignedOutAuthErrorMessage,
   filterLoadedOrders,
@@ -118,6 +120,7 @@ import {
   type CustomerDashboardAuthenticatedViewProps,
   type DashboardApiDependencies,
   type DashboardDataState,
+  type DashboardLogoutFailureState,
   type DashboardTab,
 } from '../src/components/CustomerDashboard';
 import { renderToStaticMarkup } from 'react-dom/server';
@@ -7180,5 +7183,823 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
     );
     assert.ok(submittingHtml.includes('aria-disabled="true"'));
     assert.ok(submittingHtml.includes('Redirecting to Shopify…'));
+  });
+
+  // --------------------------------------------------------------------------
+  // TEST 19: Bounded Logout Error Handling, Discovery/URL Guard & Honest Retry
+  // --------------------------------------------------------------------------
+  await t.test('19. Bounded logout error handling: branch ordering, optional-read isolation, discovery/URL guard, and cookie-less retry UX', async () => {
+    const trustedBaseUrl = 'https://shop.sanelowmusiclabel.co.za';
+    const prevEnv = {
+      ENABLE_CUSTOM_CUSTOMER_ACCOUNTS: process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
+      CUSTOMER_ACCOUNT_TESTING_ENABLED: process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED,
+      CUSTOMER_ACCOUNT_TESTER_SECRET: process.env.CUSTOMER_ACCOUNT_TESTER_SECRET,
+      SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID: process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID,
+      SITE_URL: process.env.SITE_URL,
+    };
+    const originalFetch = globalThis.fetch;
+
+    const makeSession = (id: string, idToken?: string): StoredSession => ({
+      id,
+      accessToken: 'shcat_mock_access_tok',
+      refreshToken: 'shcrt_mock_refresh_tok',
+      idToken,
+      expiresAt: Date.now() + 3600_000,
+      sessionExpiresAt: Date.now() + 86400_000,
+      customerId: 'gid://shopify/Customer/998877',
+      customerEmail: 'collector@sanelowmusiclabel.co.za',
+      customerName: 'Alex Collector',
+      createdAt: Date.now(),
+      updatedAt: Date.now(),
+    });
+
+    try {
+      process.env.SITE_URL = trustedBaseUrl;
+      process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID = 'shp_mock_test_client_id_123';
+
+      // 19.1 Disabled-account deletion failure returns HTTP 500 STORAGE_DELETION_FAILED before fallback
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_disabled'), 3600);
+        setSessionStoreForTest({
+          ...memStore,
+          get: (id: string) => memStore.get(id),
+          delete: async () => {
+            throw new SessionStorageError('Simulated Redis DEL outage');
+          },
+          set: (id: string, s: StoredSession, ttl: number) => memStore.set(id, s, ttl),
+          acquireLock: (k: string, tok: string, ttl: number) => memStore.acquireLock(k, tok, ttl),
+          releaseLock: (k: string, tok: string) => memStore.releaseLock(k, tok),
+          commitRefreshedSession: (...args) => memStore.commitRefreshedSession(...args),
+        });
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'false';
+        delete process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED;
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(res.statusCode, 500);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'STORAGE_DELETION_FAILED');
+        assert.equal(body.localSessionInvalidated, false);
+        assert.equal(body.localDeletionStatus, 'failed');
+        assert.equal(body.hostedLogoutCompleted, false);
+        assert.equal(body.hostedLogoutStatus, 'not_attempted');
+        assert.equal(body.logoutUrl, undefined);
+        assert.ok(String(res.headers['set-cookie']).includes(`${AUTH_COOKIE_NAME}=;`) && String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.2 Tester-gate storage outage returns HTTP 500 STORAGE_DELETION_FAILED (does not fall back to 200)
+      {
+        const memStore = new InMemorySessionStore();
+        const testerId = crypto.randomBytes(32).toString('hex');
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_tester'), 3600);
+
+        setSessionStoreForTest({
+          ...memStore,
+          getRaw: async () => {
+            throw new SessionStorageError('Simulated Redis GET outage');
+          },
+          get: async () => {
+            throw new SessionStorageError('Simulated Redis GET outage');
+          },
+          delete: async () => {
+            throw new SessionStorageError('Simulated Redis DEL outage');
+          },
+          set: (id: string, s: StoredSession, ttl: number) => memStore.set(id, s, ttl),
+          acquireLock: (k: string, tok: string, ttl: number) => memStore.acquireLock(k, tok, ttl),
+          releaseLock: (k: string, tok: string) => memStore.releaseLock(k, tok),
+          commitRefreshedSession: (...args) => memStore.commitRefreshedSession(...args),
+        });
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'false';
+        process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+        process.env.CUSTOMER_ACCOUNT_TESTER_SECRET = TEST_VALID_SECRET;
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: {
+            origin: trustedBaseUrl,
+            cookie: `${TESTER_COOKIE_NAME}=${testerId}; ${AUTH_COOKIE_NAME}=${sessId}`,
+          },
+        });
+        await authHandler(req, res);
+
+        assert.equal(res.statusCode, 500);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'STORAGE_DELETION_FAILED');
+        assert.equal(body.localSessionInvalidated, false);
+        assert.equal(body.localDeletionStatus, 'failed');
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.3 Optional-read failure does NOT prevent deletion; succeeds without id_token_hint and never sets hostedLogoutCompleted:true
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_read_err'), 3600);
+        let deleteCalledWith: string | null = null;
+
+        setSessionStoreForTest({
+          ...memStore,
+          get: async () => {
+            throw new SessionStorageError('Simulated read failure');
+          },
+          delete: async (id: string) => {
+            deleteCalledWith = id;
+            await memStore.delete(id);
+          },
+          set: (id: string, s: StoredSession, ttl: number) => memStore.set(id, s, ttl),
+          acquireLock: (k: string, tok: string, ttl: number) => memStore.acquireLock(k, tok, ttl),
+          releaseLock: (k: string, tok: string) => memStore.releaseLock(k, tok),
+          commitRefreshedSession: (...args) => memStore.commitRefreshedSession(...args),
+        });
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest(testDiscovery);
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(deleteCalledWith, sessId);
+        assert.equal(await memStore.get(sessId), null);
+        assert.equal(res.statusCode, 200);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, true);
+        assert.equal(body.localSessionInvalidated, true);
+        assert.equal(body.localDeletionStatus, 'confirmed_deleted');
+        assert.equal(body.hostedLogoutCompleted, false);
+        assert.equal(body.hostedLogoutStatus, 'redirect_prepared');
+        assert.ok(body.logoutUrl.startsWith(testDiscovery.end_session_endpoint));
+        assert.ok(!body.logoutUrl.includes('id_token_hint'));
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.4 Deletion failure + discovery failure still fails at STORAGE_DELETION_FAILED without calling discovery
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_both_fail'), 3600);
+        setSessionStoreForTest({
+          ...memStore,
+          get: (id: string) => memStore.get(id),
+          delete: async () => {
+            throw new SessionStorageError('Simulated DEL error');
+          },
+          set: (id: string, s: StoredSession, ttl: number) => memStore.set(id, s, ttl),
+          acquireLock: (k: string, tok: string, ttl: number) => memStore.acquireLock(k, tok, ttl),
+          releaseLock: (k: string, tok: string) => memStore.releaseLock(k, tok),
+          commitRefreshedSession: (...args) => memStore.commitRefreshedSession(...args),
+        });
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest(null);
+        let discoveryCalled = false;
+        globalThis.fetch = async () => {
+          discoveryCalled = true;
+          throw new Error('OIDC discovery unreachable');
+        };
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(discoveryCalled, false);
+        assert.equal(res.statusCode, 500);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'STORAGE_DELETION_FAILED');
+        assert.equal(body.localSessionInvalidated, false);
+        assert.equal(body.localDeletionStatus, 'failed');
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.5 Deletion success + discovery failure clears cookie and returns 502 HOSTED_LOGOUT_UNAVAILABLE with honest copy
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_disc_fail'), 3600);
+        setSessionStoreForTest(memStore);
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest(null);
+        globalThis.fetch = async () => new Response('Bad Gateway', { status: 502 });
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(await memStore.get(sessId), null, 'Local session must be deleted even when discovery fails');
+        assert.equal(res.statusCode, 502);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'HOSTED_LOGOUT_UNAVAILABLE');
+        assert.equal(body.localSessionInvalidated, true);
+        assert.equal(body.localDeletionStatus, 'confirmed_deleted');
+        assert.equal(body.hostedLogoutCompleted, false);
+        assert.equal(body.hostedLogoutStatus, 'unavailable');
+        assert.equal(body.hostedAccountUrl, HOSTED_ACCOUNT_FALLBACK_URL);
+        assert.match(body.message, /could not be initiated/i);
+        assert.ok(!/definitely.*active/i.test(body.message));
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.6 Deletion success + hosted logout URL construction/validation failure clears cookie and returns 502 HOSTED_LOGOUT_UNAVAILABLE
+      for (const badEndSession of ['not-a-valid-url', 'http://shopify.com/logout', 'https://untrusted.example/logout']) {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_bad_url'), 3600);
+        setSessionStoreForTest(memStore);
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest({
+          ...testDiscovery,
+          end_session_endpoint: badEndSession,
+        });
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(await memStore.get(sessId), null);
+        assert.equal(res.statusCode, 502);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, false);
+        assert.equal(body.error, 'HOSTED_LOGOUT_UNAVAILABLE');
+        assert.equal(body.localSessionInvalidated, true);
+        assert.equal(body.localDeletionStatus, 'confirmed_deleted');
+        assert.equal(body.hostedLogoutCompleted, false);
+        assert.equal(body.hostedLogoutStatus, 'unavailable');
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.7 Successful logout with idTokenHint prepares redirect without claiming hostedLogoutCompleted:true
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_success'), 3600);
+        setSessionStoreForTest(memStore);
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest(testDiscovery);
+
+        const { req, res } = createMockReqRes({
+          method: 'POST',
+          url: '/api/auth?action=logout',
+          headers: { origin: trustedBaseUrl, cookie: `${AUTH_COOKIE_NAME}=${sessId}` },
+        });
+        await authHandler(req, res);
+
+        assert.equal(await memStore.get(sessId), null);
+        assert.equal(res.statusCode, 200);
+        const body = JSON.parse(res.data);
+        assert.equal(body.success, true);
+        assert.equal(body.localSessionInvalidated, true);
+        assert.equal(body.localDeletionStatus, 'confirmed_deleted');
+        assert.equal(body.hostedLogoutCompleted, false);
+        assert.equal(body.hostedLogoutStatus, 'redirect_prepared');
+        assert.ok(body.logoutUrl.includes('id_token_hint=mock_id_tok_success'));
+        assert.ok(String(res.headers['set-cookie']).includes('Max-Age=0'));
+      }
+
+      // 19.8 Storage failure followed by cookie-less frontend retry remains unresolved & preserves cross-tab locking
+      {
+        const memStore = new InMemorySessionStore();
+        const sessId = crypto.randomBytes(32).toString('hex');
+        await memStore.set(sessId, makeSession(sessId, 'mock_id_tok_fe_retry'), 3600);
+
+        let browserHasSessionCookie = true;
+        let simulateDeleteFailure = true;
+
+        setSessionStoreForTest({
+          ...memStore,
+          get: (id: string) => memStore.get(id),
+          delete: async (id: string) => {
+            if (simulateDeleteFailure) {
+              throw new SessionStorageError('Simulated transient Redis failure');
+            }
+            await memStore.delete(id);
+          },
+          set: (id: string, s: StoredSession, ttl: number) => memStore.set(id, s, ttl),
+          acquireLock: (k: string, tok: string, ttl: number) => memStore.acquireLock(k, tok, ttl),
+          releaseLock: (k: string, tok: string) => memStore.releaseLock(k, tok),
+          commitRefreshedSession: (...args) => memStore.commitRefreshedSession(...args),
+        });
+        process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+        setCachedDiscoveryForTest(testDiscovery);
+
+        globalThis.fetch = async (input: any) => {
+          const url = typeof input === 'string' ? input : input?.url || '';
+          if (url.includes('/api/auth?action=logout')) {
+            const { req, res } = createMockReqRes({
+              method: 'POST',
+              url: '/api/auth?action=logout',
+              headers: {
+                origin: trustedBaseUrl,
+                ...(browserHasSessionCookie ? { cookie: `${AUTH_COOKIE_NAME}=${sessId}` } : {}),
+              },
+            });
+            await authHandler(req, res);
+            const setCookieStr = String(res.headers['set-cookie'] || '');
+            if (setCookieStr.includes(`${AUTH_COOKIE_NAME}=;`) && setCookieStr.includes('Max-Age=0')) {
+              browserHasSessionCookie = false;
+            }
+            return new Response(res.data, {
+              status: res.statusCode,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return originalFetch(input);
+        };
+
+        const busListeners = new Map<string, Set<(ev: { data: unknown }) => void>>();
+        const createSharedBroadcastChannel = (name: string) => {
+          if (!busListeners.has(name)) busListeners.set(name, new Set());
+          const listeners = busListeners.get(name)!;
+          return {
+            postMessage: (msg: unknown) => {
+              for (const l of listeners) l({ data: msg });
+            },
+            close: () => {},
+            addEventListener: (_: 'message', l: (ev: { data: unknown }) => void) => listeners.add(l),
+            removeEventListener: (_: 'message', l: (ev: { data: unknown }) => void) => listeners.delete(l),
+          };
+        };
+
+        const winDash = new EventTarget();
+        const winSib = new EventTarget();
+        const sessionA = {
+          authenticated: true,
+          configured: true,
+          enabled: true,
+          isTester: false,
+          customer: { id: 'gid://shopify/Customer/998877', email: 'c@sanelowmusiclabel.co.za', name: 'Alex' },
+          hostedFallbackUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+        };
+        const sessionGuest = {
+          authenticated: false,
+          configured: true,
+          enabled: true,
+          isTester: false,
+          hostedFallbackUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+        };
+        const coordDash = createSessionVerificationCoordinator({
+          fetchSession: async () => sessionA,
+          wishlistCoordinator: createWishlistCoordinator({
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+          }),
+        });
+        const coordSib = createSessionVerificationCoordinator({
+          fetchSession: async () => sessionGuest,
+          wishlistCoordinator: createWishlistCoordinator({
+            storage: { getItem: () => null, setItem: () => {}, removeItem: () => {} },
+          }),
+        });
+        const unbindDash = bindBrowserSessionSync(coordDash, {
+          windowTarget: winDash as any,
+          documentTarget: { addEventListener: () => {}, removeEventListener: () => {}, visibilityState: 'visible', hasFocus: () => true },
+          createBroadcastChannel: createSharedBroadcastChannel,
+          storage: { setItem: () => {} },
+          tabInstanceId: 'tab-dash-19',
+        });
+        const unbindSib = bindBrowserSessionSync(coordSib, {
+          windowTarget: winSib as any,
+          documentTarget: { addEventListener: () => {}, removeEventListener: () => {}, visibilityState: 'visible', hasFocus: () => true },
+          createBroadcastChannel: createSharedBroadcastChannel,
+          storage: { setItem: () => {} },
+          tabInstanceId: 'tab-sib-19',
+        });
+
+        try {
+          const activeLogoutAttemptRef = { current: null as string | null };
+          const unresolvedServerDeletionRef = { current: false };
+          let dashLoggingOut = false;
+          let dashLogoutError: string | null = null;
+          let dashFailureState: DashboardLogoutFailureState | null = null;
+          let redirectUrl: string | null = null;
+          const observedEvents: string[] = [];
+          winDash.addEventListener('customer-logout-started', () => observedEvents.push('started'));
+          winDash.addEventListener('customer-logout-completed', () => observedEvents.push('completed'));
+          winDash.addEventListener('customer-logout-failed', () => observedEvents.push('failed'));
+
+          // Attempt 1: hits 500 STORAGE_DELETION_FAILED and clears browser cookie
+          const attempt1 = await executeDashboardLogout({
+            activeLogoutAttemptRef,
+            unresolvedServerDeletionRef,
+            isLoggingOut: dashLoggingOut,
+            setIsLoggingOut: (v) => {
+              dashLoggingOut = v;
+            },
+            setLogoutError: (e) => {
+              dashLogoutError = e;
+            },
+            setLogoutFailureState: (s) => {
+              dashFailureState = s;
+            },
+            eventTarget: winDash,
+            onRedirect: (u) => {
+              redirectUrl = u || '__reload__';
+            },
+          });
+          assert.ok(attempt1);
+          assert.equal(browserHasSessionCookie, false, 'Cookie was cleared on failed backend logout');
+          assert.equal(unresolvedServerDeletionRef.current, true);
+          assert.equal(dashFailureState?.kind, 'server-deletion-failed');
+          assert.equal(redirectUrl, null);
+          assert.deepEqual(observedEvents, ['started', 'failed']);
+          assert.equal(coordSib.getState().sessionStatus, 'unresolved');
+
+          // Attempt 2: Redis is healthy again, but browser sends cookie-less retry -> backend returns 200 with no_target_supplied
+          simulateDeleteFailure = false;
+          const attempt2 = await executeDashboardLogout({
+            activeLogoutAttemptRef,
+            unresolvedServerDeletionRef,
+            isLoggingOut: dashLoggingOut,
+            setIsLoggingOut: (v) => {
+              dashLoggingOut = v;
+            },
+            setLogoutError: (e) => {
+              dashLogoutError = e;
+            },
+            setLogoutFailureState: (s) => {
+              dashFailureState = s;
+            },
+            eventTarget: winDash,
+            onRedirect: (u) => {
+              redirectUrl = u || '__reload__';
+            },
+          });
+          assert.ok(attempt2 && attempt2 !== attempt1);
+          assert.equal(redirectUrl, null, 'Cookie-less retry after storage failure must NOT trigger redirect');
+          assert.ok(!observedEvents.includes('completed'), 'Cookie-less retry after storage failure must NOT emit logout-completed');
+          assert.equal(dashFailureState?.kind, 'server-deletion-unresolved-after-retry');
+          assert.match(dashLogoutError || '', /cookie was already cleared.*cannot confirm/i);
+          assert.equal(unresolvedServerDeletionRef.current, true);
+          assert.equal(activeLogoutAttemptRef.current, attempt2, 'Attempt correlation preserved for recovery');
+          assert.equal(coordSib.getState().sessionStatus, 'unresolved', 'Sibling tab stays locked/unresolved');
+
+          // Resume Session recovery preserves unresolvedServerDeletionRef so signed-out view never claims cleanup completed
+          const recoveredId = executeDashboardResumeSession({
+            activeLogoutAttemptRef,
+            setLogoutError: (e) => {
+              dashLogoutError = e;
+            },
+            setLogoutFailureState: (s) => {
+              dashFailureState = s;
+            },
+            setIsLoggingOut: (v) => {
+              dashLoggingOut = v;
+            },
+            controller: null,
+            eventTarget: winDash,
+          });
+          assert.equal(recoveredId, attempt2);
+          assert.equal(unresolvedServerDeletionRef.current, true);
+          const signedOutWithNotice = renderToStaticMarkup(
+            React.createElement(CustomerDashboardSignedOutView, {
+              hostedUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+              unresolvedCleanupNotice:
+                'An earlier server-side sign-out attempt failed before your browser session cookie was cleared.',
+              onNavigateHome: () => {},
+            })
+          );
+          assert.ok(signedOutWithNotice.includes('Earlier server sign-out unresolved'));
+
+          // Contrast: 502 HOSTED_LOGOUT_UNAVAILABLE keeps localSessionInvalidated:true and DOES allow subsequent hosted retry redirect
+          const hostedRef = { current: null as string | null };
+          const hostedUnresolvedRef = { current: false };
+          let hostedFailureState: DashboardLogoutFailureState | null = null;
+          let hostedRedirect: string | null = null;
+
+          // Mock direct fetch returning 502 HOSTED_LOGOUT_UNAVAILABLE then 200 redirect_prepared
+          let callIdx = 0;
+          globalThis.fetch = async () => {
+            callIdx += 1;
+            if (callIdx === 1) {
+              return new Response(
+                JSON.stringify({
+                  success: false,
+                  error: 'HOSTED_LOGOUT_UNAVAILABLE',
+                  message: 'Your local session was cleared, but hosted sign-out could not be initiated right now.',
+                  localSessionInvalidated: true,
+                  localDeletionStatus: 'confirmed_deleted',
+                  hostedLogoutCompleted: false,
+                  hostedLogoutStatus: 'unavailable',
+                  hostedAccountUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+                }),
+                { status: 502, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                success: true,
+                logoutUrl: `${testDiscovery.end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(trustedBaseUrl + '/account')}`,
+                localSessionInvalidated: false,
+                localDeletionStatus: 'no_target_supplied',
+                hostedLogoutCompleted: false,
+                hostedLogoutStatus: 'redirect_prepared',
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          };
+
+          await executeDashboardLogout({
+            activeLogoutAttemptRef: hostedRef,
+            unresolvedServerDeletionRef: hostedUnresolvedRef,
+            isLoggingOut: false,
+            setIsLoggingOut: () => {},
+            setLogoutError: () => {},
+            setLogoutFailureState: (s) => {
+              hostedFailureState = s;
+            },
+            onRedirect: (u) => {
+              hostedRedirect = u || null;
+            },
+          });
+          assert.equal(hostedFailureState?.kind, 'hosted-logout-unavailable');
+          assert.equal(hostedUnresolvedRef.current, false);
+          assert.equal(hostedRedirect, null);
+
+          await executeDashboardLogout({
+            activeLogoutAttemptRef: hostedRef,
+            unresolvedServerDeletionRef: hostedUnresolvedRef,
+            isLoggingOut: false,
+            setIsLoggingOut: () => {},
+            setLogoutError: () => {},
+            setLogoutFailureState: (s) => {
+              hostedFailureState = s;
+            },
+            onRedirect: (u) => {
+              hostedRedirect = u || null;
+            },
+          });
+          assert.ok(hostedRedirect && hostedRedirect.startsWith(testDiscovery.end_session_endpoint));
+        } finally {
+          unbindDash();
+          unbindSib();
+        }
+      }
+
+      // 19.9 Storage failure -> later confirmed_deleted of a current/unspecified target still does NOT resolve earlier failure
+      {
+        const winTarget = new EventTarget();
+        const attemptRef = { current: null as string | null };
+        const unresolvedRef = { current: false };
+        let failureState: DashboardLogoutFailureState | null = null;
+        let logoutErrorMsg: string | null = null;
+        let redirectTarget: string | null = null;
+        const events: string[] = [];
+        winTarget.addEventListener('customer-logout-started', () => events.push('started'));
+        winTarget.addEventListener('customer-logout-completed', () => events.push('completed'));
+        winTarget.addEventListener('customer-logout-failed', () => events.push('failed'));
+        winTarget.addEventListener('customer-logout-recovered', () => events.push('recovered'));
+
+        // Step 1: Server deletion failure for target session A
+        await executeDashboardLogout({
+          activeLogoutAttemptRef: attemptRef,
+          unresolvedServerDeletionRef: unresolvedRef,
+          isLoggingOut: false,
+          setIsLoggingOut: () => {},
+          setLogoutError: (e) => {
+            logoutErrorMsg = e;
+          },
+          setLogoutFailureState: (s) => {
+            failureState = s;
+          },
+          performLogout: async () => ({
+            success: false,
+            errorCode: 'STORAGE_DELETION_FAILED',
+            error: 'Browser session cleared, but server-side session deletion failed.',
+            localSessionInvalidated: false,
+            localDeletionStatus: 'failed',
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'not_attempted',
+          }),
+          eventTarget: winTarget,
+          onRedirect: (u) => {
+            redirectTarget = u || '__reload__';
+          },
+        });
+        assert.equal(unresolvedRef.current, true);
+        assert.equal(failureState?.kind, 'server-deletion-failed');
+
+        // Even after Resume Session in the same mounted dashboard, unresolved marker remains true
+        executeDashboardResumeSession({
+          activeLogoutAttemptRef: attemptRef,
+          setLogoutError: (e) => {
+            logoutErrorMsg = e;
+          },
+          setLogoutFailureState: (s) => {
+            failureState = s;
+          },
+          setIsLoggingOut: () => {},
+          controller: null,
+          eventTarget: winTarget,
+        });
+        assert.equal(unresolvedRef.current, true);
+
+        // Step 2: Later logout succeeds with confirmed_deleted for whatever current session cookie existed
+        await executeDashboardLogout({
+          activeLogoutAttemptRef: attemptRef,
+          unresolvedServerDeletionRef: unresolvedRef,
+          isLoggingOut: false,
+          setIsLoggingOut: () => {},
+          setLogoutError: (e) => {
+            logoutErrorMsg = e;
+          },
+          setLogoutFailureState: (s) => {
+            failureState = s;
+          },
+          performLogout: async () => ({
+            success: true,
+            logoutUrl: `${testDiscovery.end_session_endpoint}?post_logout_redirect_uri=${encodeURIComponent(trustedBaseUrl + '/account')}`,
+            localSessionInvalidated: true,
+            localDeletionStatus: 'confirmed_deleted',
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'redirect_prepared',
+          }),
+          eventTarget: winTarget,
+          onRedirect: (u) => {
+            redirectTarget = u || '__reload__';
+          },
+        });
+
+        assert.equal(unresolvedRef.current, true, 'Unresolved marker must NOT be cleared by confirmed_deleted of current target');
+        assert.equal(redirectTarget, null, 'Must NOT redirect as if earlier failed target cleanup was confirmed');
+        assert.ok(!events.includes('completed'), 'Must NOT emit customer-logout-completed when earlier server deletion is unresolved');
+        assert.equal(failureState?.kind, 'server-deletion-unresolved-after-retry');
+        assert.equal(failureState?.retryOutcome, 'confirmed_current_only');
+        assert.match(logoutErrorMsg || '', /earlier.*remains unresolved/i);
+
+        const copyConfirmedCurrent = resolveLogoutRecoveryCopy(failureState, HOSTED_ACCOUNT_FALLBACK_URL);
+        assert.equal(copyConfirmedCurrent.headingText, 'Sign Out Incomplete');
+        assert.match(copyConfirmedCurrent.descriptionText, /current session was cleared/i);
+        assert.match(copyConfirmedCurrent.descriptionText, /remains unresolved/i);
+      }
+
+      // 19.10 Ordinary confirmed_deleted with NO prior failure retains existing success behaviour
+      {
+        const winTarget = new EventTarget();
+        const attemptRef = { current: null as string | null };
+        const unresolvedRef = { current: false };
+        let failureState: DashboardLogoutFailureState | null = null;
+        let redirectTarget: string | null = null;
+        const events: string[] = [];
+        winTarget.addEventListener('customer-logout-started', () => events.push('started'));
+        winTarget.addEventListener('customer-logout-completed', () => events.push('completed'));
+        winTarget.addEventListener('customer-logout-failed', () => events.push('failed'));
+
+        await executeDashboardLogout({
+          activeLogoutAttemptRef: attemptRef,
+          unresolvedServerDeletionRef: unresolvedRef,
+          isLoggingOut: false,
+          setIsLoggingOut: () => {},
+          setLogoutError: () => {},
+          setLogoutFailureState: (s) => {
+            failureState = s;
+          },
+          performLogout: async () => ({
+            success: true,
+            logoutUrl: `${testDiscovery.end_session_endpoint}?id_token_hint=tok_ok`,
+            localSessionInvalidated: true,
+            localDeletionStatus: 'confirmed_deleted',
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'redirect_prepared',
+          }),
+          eventTarget: winTarget,
+          onRedirect: (u) => {
+            redirectTarget = u || null;
+          },
+        });
+
+        assert.equal(unresolvedRef.current, false);
+        assert.equal(failureState, null);
+        assert.equal(attemptRef.current, null);
+        assert.deepEqual(events, ['started', 'completed']);
+        assert.equal(redirectTarget, `${testDiscovery.end_session_endpoint}?id_token_hint=tok_ok`);
+      }
+
+      // 19.11 Generic/network/CSRF/malformed/unknown failure copy never claims cookie was cleared or local deletion confirmed
+      {
+        const scenarios: Array<{ label: string; mockResponse: () => Promise<Response> | never }> = [
+          {
+            label: 'network-error',
+            mockResponse: () => {
+              throw new TypeError('Failed to fetch');
+            },
+          },
+          {
+            label: 'csrf-403',
+            mockResponse: async () =>
+              new Response(JSON.stringify({ error: 'CSRF_VALIDATION_FAILED', message: 'Unauthorized logout request.' }), {
+                status: 403,
+                headers: { 'Content-Type': 'application/json' },
+              }),
+          },
+          {
+            label: 'malformed-200',
+            mockResponse: async () =>
+              new Response('<html>502</html>', { status: 200, headers: { 'Content-Type': 'text/html' } }),
+          },
+          {
+            label: 'unknown-503',
+            mockResponse: async () =>
+              new Response('Service Unavailable', { status: 503, headers: { 'Content-Type': 'text/plain' } }),
+          },
+        ];
+
+        for (const sc of scenarios) {
+          globalThis.fetch = async () => sc.mockResponse();
+          const attemptRef = { current: null as string | null };
+          const unresolvedRef = { current: false };
+          let failureState: DashboardLogoutFailureState | null = null;
+          let errorText: string | null = null;
+
+          await executeDashboardLogout({
+            activeLogoutAttemptRef: attemptRef,
+            unresolvedServerDeletionRef: unresolvedRef,
+            isLoggingOut: false,
+            setIsLoggingOut: () => {},
+            setLogoutError: (e) => {
+              errorText = e;
+            },
+            setLogoutFailureState: (s) => {
+              failureState = s;
+            },
+          });
+
+          assert.equal(unresolvedRef.current, false, `${sc.label} must not mark server deletion as failed/cookie-cleared`);
+          assert.equal(failureState?.kind, 'generic-error', `${sc.label} must map to generic-error`);
+          assert.ok(errorText);
+
+          const copy = resolveLogoutRecoveryCopy(failureState, HOSTED_ACCOUNT_FALLBACK_URL);
+          assert.equal(copy.headingText, 'Sign Out Incomplete');
+          assert.ok(
+            !/your browser (?:session )?cookie was cleared|local server session were cleared|current session was cleared|confirmed.*deleted|earlier.*cleared/i.test(
+              copy.descriptionText
+            ),
+            `${sc.label} recovery copy must NOT claim the cookie or session was cleared`
+          );
+          assert.match(
+            copy.descriptionText,
+            /could not complete sign out or confirm whether your browser cookie or server session was cleared/i
+          );
+          assert.equal(copy.showHostedAccountLink, false);
+        }
+
+        // Verify distinct honest copy for server-deletion-failed vs hosted-logout-unavailable
+        const storageFailCopy = resolveLogoutRecoveryCopy(
+          {
+            kind: 'server-deletion-failed',
+            message: 'Browser session cleared, but server-side session deletion failed.',
+            errorCode: 'STORAGE_DELETION_FAILED',
+            localSessionInvalidated: false,
+          },
+          HOSTED_ACCOUNT_FALLBACK_URL
+        );
+        assert.equal(storageFailCopy.headingText, 'Sign Out Incomplete');
+        assert.match(storageFailCopy.descriptionText, /browser session cookie was cleared/i);
+        assert.match(storageFailCopy.descriptionText, /server-side session deletion failed/i);
+
+        const hostedFailCopy = resolveLogoutRecoveryCopy(
+          {
+            kind: 'hosted-logout-unavailable',
+            message: 'Your local session was cleared, but hosted sign-out could not be initiated right now.',
+            errorCode: 'HOSTED_LOGOUT_UNAVAILABLE',
+            localSessionInvalidated: true,
+            hostedAccountUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+          },
+          HOSTED_ACCOUNT_FALLBACK_URL
+        );
+        assert.equal(hostedFailCopy.headingText, 'Hosted Sign Out Unavailable');
+        assert.match(hostedFailCopy.descriptionText, /local server session were cleared/i);
+        assert.match(hostedFailCopy.descriptionText, /hosted Shopify sign-out URL preparation failed/i);
+        assert.equal(hostedFailCopy.showHostedAccountLink, true);
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      setCachedDiscoveryForTest(null);
+      setSessionStoreForTest(null);
+      for (const [k, v] of Object.entries(prevEnv)) {
+        if (v === undefined) delete process.env[k];
+        else process.env[k] = v;
+      }
+    }
   });
 });
