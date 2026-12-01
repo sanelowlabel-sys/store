@@ -1,8 +1,9 @@
 import React, { useState } from 'react';
 import { ShoppingBag, Heart, Search, Globe, X, Menu, Truck, User } from 'lucide-react';
 import { Category, CustomerSession } from '../types';
-import { SUPPORTED_CURRENCIES, formatPrice } from '../data/products';
+import { SUPPORTED_CURRENCIES } from '../data/products';
 import { SHOPIFY_CUSTOMER_ACCOUNT_URL, ENABLE_CUSTOM_CUSTOMER_ACCOUNTS } from '../lib/shopify';
+import { parseCartMoney, type MoneyValue } from './CartDrawer';
 
 export type HeaderSessionStatus = 'unresolved' | 'authenticated' | 'guest';
 
@@ -98,7 +99,7 @@ interface NavbarProps {
   currency: string;
   onSelectCurrency: (curr: string) => void;
   cartCount: number;
-  cartTotalAmount: number;
+  cartTotal?: MoneyValue | null;
   wishlistCount: number;
   onOpenCart: () => void;
   onOpenWishlist: () => void;
@@ -124,7 +125,7 @@ export const Navbar: React.FC<NavbarProps> = ({
   currency,
   onSelectCurrency,
   cartCount,
-  cartTotalAmount,
+  cartTotal = null,
   wishlistCount,
   onOpenCart,
   onOpenWishlist,
@@ -156,6 +157,8 @@ export const Navbar: React.FC<NavbarProps> = ({
   });
   const isCustomAccountsActive =
     isCustomAccountsEnabled || Boolean(customerSession?.isTester) || accountDisplay.status === 'authenticated';
+  const parsedCartTotal = cartCount > 0 ? parseCartMoney(cartTotal) : null;
+  const cartTotalDisplay = parsedCartTotal ? parsedCartTotal.formatted : 'Bag';
 
   const categories: { key: Category; label: string }[] = [
     { key: 'all', label: 'All Merch' },
@@ -380,7 +383,7 @@ export const Navbar: React.FC<NavbarProps> = ({
             >
               <ShoppingBag className="w-4 h-4" />
               <span className="hidden sm:inline">
-                {cartTotalAmount > 0 ? formatPrice(cartTotalAmount, currency) : 'BAG'}
+                {cartTotalDisplay}
               </span>
               <span className="w-5 h-5 rounded-md bg-white text-[#0f172a] text-[11px] font-mono font-bold flex items-center justify-center">
                 {cartCount}

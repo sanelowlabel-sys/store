@@ -37,12 +37,12 @@ import {
   type FallbackFocusTarget,
 } from '../lib/overlay-restrictions';
 
-interface MoneyValue {
+export interface MoneyValue {
   amount?: string | number | null;
   currencyCode?: string | null;
 }
 
-interface ParsedMoney {
+export interface ParsedMoney {
   formatted: string;
   currencyCode: string;
   normalizedDecimal: string;
@@ -64,7 +64,7 @@ const SUPPORTED_CURRENCIES: Set<string> | null =
       )
     : null;
 
-function parseCartMoney(money: MoneyValue | null | undefined): ParsedMoney | null {
+export function parseCartMoney(money: MoneyValue | null | undefined): ParsedMoney | null {
   if (!money || typeof money !== 'object') return null;
 
   const rawCurrency =
@@ -80,7 +80,9 @@ function parseCartMoney(money: MoneyValue | null | undefined): ParsedMoney | nul
   let numericAmount = NaN;
 
   if (typeof money.amount === 'number') {
-    if (!Number.isFinite(money.amount) || money.amount < 0) return null;
+    if (!Number.isFinite(money.amount) || money.amount < 0 || Object.is(money.amount, -0)) {
+      return null;
+    }
     numericAmount = money.amount;
     amountStr = money.amount.toString();
   } else if (typeof money.amount === 'string') {
