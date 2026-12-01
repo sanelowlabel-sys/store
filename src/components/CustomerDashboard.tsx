@@ -34,6 +34,7 @@ import {
   fetchCustomerOrdersList,
   fetchCustomerProfileData,
   logoutCustomer,
+  type LogoutCustomerResult,
   createLogoutAttemptId,
   formatPrice,
   SHOPIFY_CUSTOMER_ACCOUNT_URL,
@@ -562,16 +563,131 @@ export function bindCustomerDashboardLifecycle({
   };
 }
 
+export type DashboardLogoutStatusKind =
+  | 'server-deletion-failed'
+  | 'server-deletion-unresolved-after-retry'
+  | 'hosted-logout-unavailable'
+  | 'generic-error';
+
+export interface DashboardLogoutFailureState {
+  kind: DashboardLogoutStatusKind;
+  message: string;
+  errorCode?: string;
+  hostedAccountUrl?: string;
+  localSessionInvalidated?: boolean;
+  retryOutcome?: 'no_target_supplied' | 'confirmed_current_only' | 'failed';
+}
+
+export interface LogoutRecoveryCopy {
+  headingText: string;
+  descriptionText: string;
+  detailLabel: string;
+  recoveryNote: string | null;
+  showHostedAccountLink: boolean;
+  hostedFallbackHref: string;
+}
+
+export function resolveLogoutRecoveryCopy(
+  failureState: DashboardLogoutFailureState | null,
+  hostedUrl: string
+): LogoutRecoveryCopy {
+  const failureKind = failureState?.kind ?? 'generic-error';
+  const hostedFallbackHref = failureState?.hostedAccountUrl || hostedUrl;
+
+  if (failureKind === 'hosted-logout-unavailable') {
+    return {
+      headingText: 'Hosted Sign Out Unavailable',
+      descriptionText:
+        'Your browser cookie and local server session were cleared, but hosted Shopify sign-out URL preparation failed so hosted sign-out could not be initiated. You can retry initiating hosted sign-out or open your Shopify account directly.',
+      detailLabel: 'Hosted Sign-Out Status',
+      recoveryNote: null,
+      showHostedAccountLink: true,
+      hostedFallbackHref,
+    };
+  }
+
+  if (failureKind === 'server-deletion-failed') {
+    return {
+      headingText: 'Sign Out Incomplete',
+      descriptionText:
+        'Your browser session cookie was cleared, but server-side session deletion failed. Automatic retry cannot confirm whether that original server session is later removed; dashboard access stays locked until you retry or explicitly resume.',
+      detailLabel: 'Error Details',
+      recoveryNote:
+        'Resuming only checks your current browser session status and does not confirm that an unresolved server session deletion succeeded.',
+      showHostedAccountLink: false,
+      hostedFallbackHref,
+    };
+  }
+
+  if (failureKind === 'server-deletion-unresolved-after-retry') {
+    let descriptionText =
+      'An earlier server-side session deletion failure remains unresolved and the latest retry did not complete. Dashboard access stays locked until you retry or explicitly resume.';
+    if (failureState?.retryOutcome === 'confirmed_current_only') {
+      descriptionText =
+        'Your current session was cleared, but the earlier server-side session deletion failure remains unresolved because this cannot confirm whether the original server session was deleted.';
+    } else if (failureState?.retryOutcome === 'no_target_supplied') {
+      descriptionText =
+        'Your earlier server-side session deletion failed and no session cookie remained to retry it, so automatic retry cannot confirm whether the original server session was deleted.';
+    }
+    return {
+      headingText: 'Sign Out Incomplete',
+      descriptionText,
+      detailLabel: 'Error Details',
+      recoveryNote:
+        'Resuming only checks your current browser session status and does not confirm that an unresolved server session deletion succeeded.',
+      showHostedAccountLink: false,
+      hostedFallbackHref,
+    };
+  }
+
+  return {
+    headingText: 'Sign Out Incomplete',
+    descriptionText:
+      'We could not complete sign out or confirm whether your browser cookie or server session was cleared. Dashboard access stays locked until sign out succeeds or you explicitly resume your session.',
+    detailLabel: 'Error Details',
+    recoveryNote:
+      'Resuming only checks your current browser session status and does not confirm whether sign-out completed on the server.',
+    showHostedAccountLink: false,
+    hostedFallbackHref,
+  };
+}
+
 export interface ExecuteDashboardLogoutOptions {
   activeLogoutAttemptRef: { current: string | null };
   isLoggingOut: boolean;
   setIsLoggingOut: (value: boolean) => void;
   setLogoutError: (value: string | null) => void;
-  performLogout?: () => Promise<{ success: boolean; logoutUrl?: string; error?: string }>;
+  unresolvedServerDeletionRef?: { current: boolean };
+  setLogoutFailureState?: (value: DashboardLogoutFailureState | null) => void;
+  performLogout?: () => Promise<LogoutCustomerResult>;
   createAttemptId?: () => string;
   eventTarget?: Pick<EventTarget, 'dispatchEvent'>;
   onRedirect?: (logoutUrl?: string) => void;
 }
+
+const fallbackUnresolvedServerDeletionMap = new WeakMap<object, { current: boolean }>();
+
+function getUnresolvedServerDeletionRef(
+  activeLogoutAttemptRef: { current: string | null },
+  explicitRef?: { current: boolean }
+): { current: boolean } {
+  if (explicitRef) return explicitRef;
+  let ref = fallbackUnresolvedServerDeletionMap.get(activeLogoutAttemptRef);
+  if (!ref) {
+    ref = { current: false };
+    fallbackUnresolvedServerDeletionMap.set(activeLogoutAttemptRef, ref);
+  }
+  return ref;
+}
+
+const UNRESOLVED_NO_TARGET_RETRY_MESSAGE =
+  'Your browser session cookie was already cleared on the earlier failed sign-out attempt, so retrying without a target cannot confirm whether the original server session was deleted.';
+
+const UNRESOLVED_CONFIRMED_CURRENT_RETRY_MESSAGE =
+  'Your current session was cleared, but the earlier server-side session deletion failure remains unresolved because this cannot confirm whether the original server session was deleted.';
+
+const UNRESOLVED_GENERIC_RETRY_MESSAGE =
+  'Your earlier server-side session deletion failure remains unresolved because automatic retry cannot confirm whether that original server session was deleted.';
 
 /**
  * Production CustomerDashboard logout runner that creates a non-sensitive logoutAttemptId
@@ -584,6 +700,12 @@ export async function executeDashboardLogout(options: ExecuteDashboardLogoutOpti
   options.activeLogoutAttemptRef.current = attemptId;
   options.setIsLoggingOut(true);
   options.setLogoutError(null);
+  options.setLogoutFailureState?.(null);
+
+  const unresolvedRef = getUnresolvedServerDeletionRef(
+    options.activeLogoutAttemptRef,
+    options.unresolvedServerDeletionRef
+  );
 
   const target = options.eventTarget ?? (typeof window !== 'undefined' ? window : undefined);
   target?.dispatchEvent(
@@ -594,7 +716,41 @@ export async function executeDashboardLogout(options: ExecuteDashboardLogoutOpti
   try {
     const res = await performLogout();
     if (res.success) {
+      // Once an earlier server deletion failed, neither no_target_supplied nor a later
+      // confirmed_deleted proves that original failed target was deleted.
+      if (unresolvedRef.current) {
+        const retryOutcome =
+          res.localDeletionStatus === 'confirmed_deleted'
+            ? 'confirmed_current_only'
+            : res.localDeletionStatus === 'no_target_supplied'
+            ? 'no_target_supplied'
+            : undefined;
+        const unresolvedMsg =
+          retryOutcome === 'confirmed_current_only'
+            ? UNRESOLVED_CONFIRMED_CURRENT_RETRY_MESSAGE
+            : retryOutcome === 'no_target_supplied'
+            ? UNRESOLVED_NO_TARGET_RETRY_MESSAGE
+            : UNRESOLVED_GENERIC_RETRY_MESSAGE;
+
+        options.setIsLoggingOut(false);
+        options.setLogoutError(unresolvedMsg);
+        options.setLogoutFailureState?.({
+          kind: 'server-deletion-unresolved-after-retry',
+          message: unresolvedMsg,
+          errorCode: res.errorCode,
+          localSessionInvalidated: false,
+          retryOutcome,
+        });
+        target?.dispatchEvent(
+          new CustomEvent('customer-logout-failed', {
+            detail: { error: unresolvedMsg, logoutAttemptId: attemptId },
+          })
+        );
+        return attemptId;
+      }
+
       options.activeLogoutAttemptRef.current = null;
+      options.setLogoutFailureState?.(null);
       target?.dispatchEvent(
         new CustomEvent('customer-logout-completed', { detail: { logoutAttemptId: attemptId } })
       );
@@ -608,20 +764,54 @@ export async function executeDashboardLogout(options: ExecuteDashboardLogoutOpti
         }
       }
     } else {
+      const isStorageFailure =
+        res.errorCode === 'STORAGE_DELETION_FAILED' || res.localDeletionStatus === 'failed';
+      const isHostedUnavailable =
+        !isStorageFailure &&
+        res.errorCode === 'HOSTED_LOGOUT_UNAVAILABLE' &&
+        res.localSessionInvalidated === true;
+
+      if (isStorageFailure) {
+        unresolvedRef.current = true;
+      }
+
+      const kind: DashboardLogoutStatusKind = isStorageFailure
+        ? 'server-deletion-failed'
+        : unresolvedRef.current
+        ? 'server-deletion-unresolved-after-retry'
+        : isHostedUnavailable
+        ? 'hosted-logout-unavailable'
+        : 'generic-error';
+
+      const errMsg = res.error || 'Failed to sign out. Please try again.';
       options.setIsLoggingOut(false);
-      options.setLogoutError(res.error || 'Failed to sign out. Please try again.');
+      options.setLogoutError(errMsg);
+      options.setLogoutFailureState?.({
+        kind,
+        message: errMsg,
+        errorCode: res.errorCode,
+        hostedAccountUrl: res.hostedAccountUrl,
+        localSessionInvalidated: res.localSessionInvalidated,
+        ...(unresolvedRef.current ? { retryOutcome: 'failed' as const } : {}),
+      });
       target?.dispatchEvent(
         new CustomEvent('customer-logout-failed', {
-          detail: { error: res.error, logoutAttemptId: attemptId },
+          detail: { error: errMsg, logoutAttemptId: attemptId },
         })
       );
     }
   } catch (err: any) {
+    const errMsg = err?.message || 'Network error during sign out.';
     options.setIsLoggingOut(false);
-    options.setLogoutError(err?.message || 'Network error during sign out.');
+    options.setLogoutError(errMsg);
+    options.setLogoutFailureState?.({
+      kind: unresolvedRef.current ? 'server-deletion-unresolved-after-retry' : 'generic-error',
+      message: errMsg,
+      ...(unresolvedRef.current ? { retryOutcome: 'failed' as const } : {}),
+    });
     target?.dispatchEvent(
       new CustomEvent('customer-logout-failed', {
-        detail: { error: err?.message, logoutAttemptId: attemptId },
+        detail: { error: errMsg, logoutAttemptId: attemptId },
       })
     );
   }
@@ -631,6 +821,7 @@ export async function executeDashboardLogout(options: ExecuteDashboardLogoutOpti
 export interface ExecuteDashboardResumeSessionOptions {
   activeLogoutAttemptRef: { current: string | null };
   setLogoutError: (value: string | null) => void;
+  setLogoutFailureState?: (value: DashboardLogoutFailureState | null) => void;
   setIsLoggingOut: (value: boolean) => void;
   controller: CustomerDashboardController | null;
   eventTarget?: Pick<EventTarget, 'dispatchEvent'>;
@@ -644,6 +835,7 @@ export function executeDashboardResumeSession(options: ExecuteDashboardResumeSes
   const attemptId = options.activeLogoutAttemptRef.current;
   options.activeLogoutAttemptRef.current = null;
   options.setLogoutError(null);
+  options.setLogoutFailureState?.(null);
   options.setIsLoggingOut(false);
 
   const target = options.eventTarget ?? (typeof window !== 'undefined' ? window : undefined);
@@ -733,6 +925,7 @@ export function guardSignInNavigationClick(params: {
 export interface CustomerDashboardSignedOutViewProps {
   sessionExpired?: boolean;
   authError?: string | null;
+  unresolvedCleanupNotice?: string | null;
   hostedUrl: string;
   loginHref?: string;
   isSigningIn?: boolean;
@@ -743,6 +936,7 @@ export interface CustomerDashboardSignedOutViewProps {
 export function CustomerDashboardSignedOutView({
   sessionExpired = false,
   authError = null,
+  unresolvedCleanupNotice = null,
   hostedUrl,
   loginHref = '/api/auth?action=login&returnTo=/account',
   isSigningIn = false,
@@ -837,6 +1031,19 @@ export function CustomerDashboardSignedOutView({
                       {authError ||
                         'Your session expired. Sign in again to access your customer account.'}
                     </p>
+                  </div>
+                </div>
+              )}
+
+              {unresolvedCleanupNotice && (
+                <div
+                  role="status"
+                  className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-amber-950 flex items-start gap-3"
+                >
+                  <AlertTriangle className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" aria-hidden="true" />
+                  <div className="space-y-1 text-xs leading-relaxed min-w-0">
+                    <p className="font-semibold text-amber-950">Earlier server sign-out unresolved</p>
+                    <p className="text-amber-900">{unresolvedCleanupNotice}</p>
                   </div>
                 </div>
               )}
@@ -2381,7 +2588,9 @@ export function CustomerDashboard({
   );
   const [isLoggingOut, setIsLoggingOut] = useState(false);
   const [logoutError, setLogoutError] = useState<string | null>(null);
+  const [logoutFailureState, setLogoutFailureState] = useState<DashboardLogoutFailureState | null>(null);
   const activeLogoutAttemptIdRef = useRef<string | null>(null);
+  const unresolvedServerDeletionRef = useRef<boolean>(false);
   const [isSigningIn, setIsSigningIn] = useState(false);
   const isSigningInRef = useRef(false);
 
@@ -2437,6 +2646,8 @@ export function CustomerDashboard({
       isLoggingOut,
       setIsLoggingOut,
       setLogoutError,
+      unresolvedServerDeletionRef,
+      setLogoutFailureState,
     });
   }
 
@@ -2444,6 +2655,7 @@ export function CustomerDashboard({
     executeDashboardResumeSession({
       activeLogoutAttemptRef: activeLogoutAttemptIdRef,
       setLogoutError,
+      setLogoutFailureState,
       setIsLoggingOut,
       controller: controllerRef.current,
     });
@@ -2574,6 +2786,11 @@ export function CustomerDashboard({
       <CustomerDashboardSignedOutView
         sessionExpired={sessionExpired}
         authError={signedOutError}
+        unresolvedCleanupNotice={
+          unresolvedServerDeletionRef.current
+            ? 'An earlier server-side sign-out attempt failed before your browser session cookie was cleared. Checking your current session here does not confirm whether that earlier server session was deleted.'
+            : null
+        }
         hostedUrl={hostedUrl}
         isSigningIn={isSigningIn}
         onStartSignIn={handleStartSignIn}
@@ -2600,6 +2817,8 @@ export function CustomerDashboard({
   // STATE C.2: Logout Error Recovery View
   // --------------------------------------------------------------------------
   if (logoutError) {
+    const recoveryCopy = resolveLogoutRecoveryCopy(logoutFailureState, hostedUrl);
+
     return (
       <div className="max-w-2xl mx-auto px-4 py-16 md:py-24 font-sans">
         <div className="bg-white border border-red-200 rounded-2xl p-6 md:p-10 shadow-xs text-center space-y-6">
@@ -2609,17 +2828,17 @@ export function CustomerDashboard({
 
           <div className="space-y-2">
             <h1 className="text-2xl font-heading font-extrabold uppercase tracking-tight text-[#0f172a]">
-              Sign Out Incomplete
+              {recoveryCopy.headingText}
             </h1>
             <p className="text-xs md:text-sm text-[#64748b] max-w-md mx-auto leading-relaxed">
-              We encountered an issue terminating your customer session. To protect your account security, dashboard access is locked until sign out succeeds or you explicitly resume your session.
+              {recoveryCopy.descriptionText}
             </p>
           </div>
 
           <div className="p-4 rounded-xl bg-red-50/50 border border-red-200 text-left space-y-1">
             <div className="flex items-center gap-2 text-xs font-bold text-red-900 font-mono uppercase">
               <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
-              <span>Error Details</span>
+              <span>{recoveryCopy.detailLabel}</span>
             </div>
             <p className="text-xs text-red-700 font-mono break-all">{logoutError}</p>
           </div>
@@ -2635,6 +2854,18 @@ export function CustomerDashboard({
               <span>{isLoggingOut ? 'Retrying Sign Out...' : 'Retry Sign Out'}</span>
             </button>
 
+            {recoveryCopy.showHostedAccountLink && (
+              <a
+                href={recoveryCopy.hostedFallbackHref}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="w-full sm:w-auto inline-flex items-center justify-center gap-2 px-6 py-3.5 bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] rounded-xl text-xs font-semibold uppercase tracking-wider transition-colors shadow-xs cursor-pointer"
+              >
+                <span>Open Shopify Account</span>
+                <ExternalLink className="w-4 h-4" />
+              </a>
+            )}
+
             <button
               type="button"
               disabled={isLoggingOut}
@@ -2644,6 +2875,12 @@ export function CustomerDashboard({
               <span>Resume Session</span>
             </button>
           </div>
+
+          {recoveryCopy.recoveryNote && (
+            <p className="text-[11px] text-[#64748b] max-w-md mx-auto leading-relaxed">
+              {recoveryCopy.recoveryNote}
+            </p>
+          )}
         </div>
       </div>
     );
