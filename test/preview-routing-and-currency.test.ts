@@ -1054,7 +1054,7 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
         currency: 'USD',
         onSelectCurrency: () => {},
         cartCount: 2,
-        cartTotalAmount: 120,
+        cartTotal: { amount: '120.00', currencyCode: 'USD' },
         wishlistCount: 3,
         onOpenCart: () => {},
         onOpenWishlist: () => {},
@@ -1074,7 +1074,7 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
         currency: 'USD',
         onSelectCurrency: () => {},
         cartCount: 2,
-        cartTotalAmount: 120,
+        cartTotal: { amount: '120.00', currencyCode: 'USD' },
         wishlistCount: 3,
         onOpenCart: () => {},
         onOpenWishlist: () => {},
@@ -1543,7 +1543,7 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
         currency: 'USD',
         onSelectCurrency: () => {},
         cartCount: 1,
-        cartTotalAmount: 45,
+        cartTotal: { amount: '45.00', currencyCode: 'USD' },
         wishlistCount: 2,
         onOpenCart: () => {},
         onOpenWishlist: () => {},
@@ -1816,7 +1816,7 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
           currency: 'USD',
           onSelectCurrency: () => {},
           cartCount: 2,
-          cartTotalAmount: 90,
+          cartTotal: { amount: '90.00', currencyCode: 'USD' },
           wishlistCount,
           onOpenCart: () => {},
           onOpenWishlist: () => {},
@@ -1876,4 +1876,191 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     assert.ok(htmlWithSaved.includes('id="navbar-brand-logo"'));
     assert.ok(htmlWithSaved.includes('aria-label="Merchandise Categories"'));
   });
+
+  it('43. Navbar formats header bag total in its own cart currency, validates edge cases, preserves Bag fallback/count/a11y/responsive markup, and wires App->Navbar safely', async () => {
+    const fs = await import('fs');
+    const path = await import('path');
+    const { formatPrice } = await import('../src/lib/shopify');
+    const { parseCartMoney } = await import('../src/components/CartDrawer');
+
+    const renderNavBag = (opts: {
+      currency?: string;
+      cartCount: number;
+      cartTotal: any;
+    }) => {
+      const html = renderToStaticMarkup(
+        React.createElement(Navbar, {
+          currentCategory: 'all',
+          onSelectCategory: () => {},
+          currency: opts.currency ?? 'USD',
+          onSelectCurrency: () => {},
+          cartCount: opts.cartCount,
+          cartTotal: opts.cartTotal,
+          wishlistCount: 1,
+          onOpenCart: () => {},
+          onOpenWishlist: () => {},
+          onOpenTrackOrder: () => {},
+          onOpenCustomerPortal: () => {},
+          onNavigateAccount: () => {},
+          searchQuery: '',
+          onSearchChange: () => {},
+          onNavigateGallery: () => {},
+        })
+      );
+
+      const btnMatch = html.match(/<button id="cart-drawer-btn"[\s\S]*?<\/button>/);
+      assert.ok(btnMatch, 'Must render #cart-drawer-btn');
+      return { html, btnHtml: btnMatch[0] };
+    };
+
+    // 1. USD cart total with UI currency set to ZAR
+    {
+      const { btnHtml } = renderNavBag({
+        currency: 'ZAR',
+        cartCount: 2,
+        cartTotal: { amount: '90.00', currencyCode: 'USD' },
+      });
+      assert.ok(btnHtml.includes(formatPrice(90, 'USD')), 'USD cart total must format as USD even when UI currency is ZAR');
+      assert.ok(!btnHtml.includes(formatPrice(90, 'ZAR')), 'Must not relabel USD cart total as ZAR');
+      assert.ok(btnHtml.includes('aria-label="View Cart"'));
+      assert.ok(btnHtml.includes('>2</span>'));
+      assert.match(btnHtml, /<span class="hidden sm:inline">[^<]*<\/span>/);
+    }
+
+    // 2. ZAR cart total with UI currency set to USD
+    {
+      const { btnHtml } = renderNavBag({
+        currency: 'USD',
+        cartCount: 3,
+        cartTotal: { amount: '1650.00', currencyCode: 'ZAR' },
+      });
+      assert.ok(btnHtml.includes(formatPrice(1650, 'ZAR')), 'ZAR cart total must format as ZAR even when UI currency is USD');
+      assert.ok(!btnHtml.includes('USD'), 'ZAR cart total must not display USD');
+      assert.ok(btnHtml.includes('aria-label="View Cart"'));
+      assert.ok(btnHtml.includes('>3</span>'));
+    }
+
+    // 3. Changing UI currency across USD, ZAR, EUR, GBP leaves an unchanged cart total unaffected
+    for (const uiCurr of ['USD', 'ZAR', 'EUR', 'GBP']) {
+      const { btnHtml } = renderNavBag({
+        currency: uiCurr,
+        cartCount: 1,
+        cartTotal: { amount: '45.00', currencyCode: 'USD' },
+      });
+      assert.ok(btnHtml.includes(formatPrice(45, 'USD')), `UI currency ${uiCurr} must not relabel USD cart total`);
+
+      const { btnHtml: zarBtnHtml } = renderNavBag({
+        currency: uiCurr,
+        cartCount: 1,
+        cartTotal: { amount: '820.00', currencyCode: 'ZAR' },
+      });
+      assert.ok(zarBtnHtml.includes(formatPrice(820, 'ZAR')), `UI currency ${uiCurr} must not relabel ZAR cart total`);
+    }
+
+    // 4. Valid zero on nonempty cart is treated as valid money (not missing/unavailable)
+    {
+      const { btnHtml: usdZero } = renderNavBag({
+        currency: 'ZAR',
+        cartCount: 1,
+        cartTotal: { amount: '0.00', currencyCode: 'USD' },
+      });
+      assert.ok(usdZero.includes(formatPrice(0, 'USD')), 'Valid zero USD cart total must format as $0.00 USD');
+      assert.ok(!usdZero.includes('>Bag<'));
+
+      const { btnHtml: zarZero } = renderNavBag({
+        currency: 'USD',
+        cartCount: 2,
+        cartTotal: { amount: '0', currencyCode: 'ZAR' },
+      });
+      assert.ok(zarZero.includes(formatPrice(0, 'ZAR')), 'Valid zero ZAR cart total must format as ZAR zero');
+      assert.ok(!zarZero.includes('>Bag<'));
+
+      const { btnHtml: numericZero } = renderNavBag({
+        currency: 'USD',
+        cartCount: 1,
+        cartTotal: { amount: 0, currencyCode: 'EUR' },
+      });
+      assert.ok(numericZero.includes(formatPrice(0, 'EUR')));
+      assert.ok(!numericZero.includes('>Bag<'));
+    }
+
+    // 5. Empty cart retains compact Bag label and count 0 (whether total is null or 0.00)
+    for (const emptyTotal of [null, undefined, { amount: '0.00', currencyCode: 'USD' }]) {
+      const { btnHtml } = renderNavBag({
+        currency: 'ZAR',
+        cartCount: 0,
+        cartTotal: emptyTotal,
+      });
+      assert.ok(btnHtml.includes('<span class="hidden sm:inline">Bag</span>'));
+      assert.ok(btnHtml.includes('>0</span>'));
+      assert.ok(btnHtml.includes('aria-label="View Cart"'));
+    }
+
+    // 6. Nonempty cart with unavailable/invalid money shows compact Bag fallback, preserves item count, accessible name, and responsive classes
+    const invalidMoneyCases: Array<{ label: string; value: any }> = [
+      { label: 'null', value: null },
+      { label: 'undefined', value: undefined },
+      { label: 'empty object', value: {} },
+      { label: 'missing amount', value: { currencyCode: 'USD' } },
+      { label: 'null amount', value: { amount: null, currencyCode: 'USD' } },
+      { label: 'missing currency', value: { amount: '90.00' } },
+      { label: 'null currency', value: { amount: '90.00', currencyCode: null } },
+      { label: 'blank currency', value: { amount: '90.00', currencyCode: '   ' } },
+      { label: 'invalid currency code BAD', value: { amount: '90.00', currencyCode: 'BAD' } },
+      { label: 'short currency code US', value: { amount: '90.00', currencyCode: 'US' } },
+      { label: 'numeric currency code 123', value: { amount: '90.00', currencyCode: '123' } },
+      { label: 'empty string amount', value: { amount: '', currencyCode: 'USD' } },
+      { label: 'whitespace string amount', value: { amount: '   ', currencyCode: 'USD' } },
+      { label: 'malformed alpha string', value: { amount: 'abc', currencyCode: 'USD' } },
+      { label: 'malformed unit string', value: { amount: '12px', currencyCode: 'USD' } },
+      { label: 'malformed currency prefix string', value: { amount: '$90.00', currencyCode: 'USD' } },
+      { label: 'malformed multi-dot string', value: { amount: '90.00.1', currencyCode: 'USD' } },
+      { label: 'malformed comma string', value: { amount: '1,200.00', currencyCode: 'USD' } },
+      { label: 'malformed lone dot', value: { amount: '.', currencyCode: 'USD' } },
+      { label: 'malformed scientific string', value: { amount: '1e5', currencyCode: 'USD' } },
+      { label: 'string NaN', value: { amount: 'NaN', currencyCode: 'USD' } },
+      { label: 'string Infinity', value: { amount: 'Infinity', currencyCode: 'USD' } },
+      { label: 'negative string amount', value: { amount: '-10.00', currencyCode: 'USD' } },
+      { label: 'negative zero string', value: { amount: '-0', currencyCode: 'USD' } },
+      { label: 'negative number amount', value: { amount: -10, currencyCode: 'USD' } },
+      { label: 'negative small number', value: { amount: -0.01, currencyCode: 'USD' } },
+      { label: 'negative zero number', value: { amount: -0, currencyCode: 'USD' } },
+      { label: 'numeric NaN', value: { amount: NaN, currencyCode: 'USD' } },
+      { label: 'numeric Infinity', value: { amount: Infinity, currencyCode: 'USD' } },
+      { label: 'numeric -Infinity', value: { amount: -Infinity, currencyCode: 'USD' } },
+    ];
+
+    for (const tc of invalidMoneyCases) {
+      assert.equal(parseCartMoney(tc.value), null, `parseCartMoney must reject ${tc.label}`);
+      const { btnHtml } = renderNavBag({
+        currency: 'ZAR',
+        cartCount: 4,
+        cartTotal: tc.value,
+      });
+      assert.ok(
+        btnHtml.includes('<span class="hidden sm:inline">Bag</span>'),
+        `Invalid case (${tc.label}) must fall back to compact "Bag" label`
+      );
+      assert.ok(btnHtml.includes('>4</span>'), `Invalid case (${tc.label}) must preserve real item count`);
+      assert.ok(btnHtml.includes('aria-label="View Cart"'), `Invalid case (${tc.label}) must preserve accessible name`);
+      assert.ok(!btnHtml.includes('$0.00'), `Invalid case (${tc.label}) must not fabricate $0.00`);
+      assert.ok(!btnHtml.includes('R 0'), `Invalid case (${tc.label}) must not fabricate R 0.00`);
+      assert.ok(!btnHtml.includes('USD 0.00'), `Invalid case (${tc.label}) must not fabricate USD 0.00`);
+      assert.ok(!btnHtml.includes('NaN'), `Invalid case (${tc.label}) must not render NaN`);
+      assert.ok(!btnHtml.includes('Infinity'), `Invalid case (${tc.label}) must not render Infinity`);
+      assert.ok(!btnHtml.includes('Unavailable'), `Invalid case (${tc.label}) must use compact Bag rather than Unavailable`);
+    }
+
+    // 7. Source wiring check: App passes combined shopifyCart.cost.totalAmount to Navbar and Navbar reuses parseCartMoney
+    const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
+    assert.ok(appSource.includes('const cartTotal = shopifyCart?.cost?.totalAmount ?? null;'));
+    assert.ok(appSource.includes('cartTotal={cartTotal}'));
+    assert.equal(appSource.includes('cartTotalAmount'), false);
+
+    const navbarSource = fs.readFileSync(path.resolve('src/components/Navbar.tsx'), 'utf-8');
+    assert.ok(navbarSource.includes('parseCartMoney'));
+    assert.equal(navbarSource.includes('cartTotalAmount'), false);
+    assert.equal(navbarSource.includes('formatPrice('), false);
+  });
 });
+

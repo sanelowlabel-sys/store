@@ -2029,7 +2029,7 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
           currency: 'USD',
           onSelectCurrency: () => {},
           cartCount: 1,
-          cartTotalAmount: 85,
+          cartTotal: { amount: '85.00', currencyCode: 'USD' },
           wishlistCount: 1,
           onOpenCart: () => {},
           onOpenWishlist: () => setIsWishlistOpen(true),
@@ -2125,5 +2125,91 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
       await dom.cleanup();
     }
   });
+
+  it('14. Mounted Navbar preserves USD and ZAR bag totals independently when switching UI currency selector', async () => {
+    const { formatPrice } = await import('../src/lib/shopify');
+    let setCartState!: React.Dispatch<
+      React.SetStateAction<{ count: number; total: { amount: string; currencyCode: string } | null }>
+    >;
+
+    function CurrencySwitchHost() {
+      const [uiCurrency, setUiCurrency] = React.useState('USD');
+      const [cartState, setCart] = React.useState<{
+        count: number;
+        total: { amount: string; currencyCode: string } | null;
+      }>({
+        count: 2,
+        total: { amount: '90.00', currencyCode: 'USD' },
+      });
+      setCartState = setCart;
+
+      return React.createElement(Navbar, {
+        currentCategory: 'all',
+        onSelectCategory: () => {},
+        currency: uiCurrency,
+        onSelectCurrency: setUiCurrency,
+        cartCount: cartState.count,
+        cartTotal: cartState.total,
+        wishlistCount: 0,
+        onOpenCart: () => {},
+        onOpenWishlist: () => {},
+        onOpenTrackOrder: () => {},
+        onOpenCustomerPortal: () => {},
+        onNavigateAccount: () => {},
+        searchQuery: '',
+        onSearchChange: () => {},
+        onNavigateGallery: () => {},
+      });
+    }
+
+    const dom = await mountTestDom(() => React.createElement(CurrencySwitchHost), {
+      strictMode: true,
+    });
+
+    try {
+      const cartBtn = dom.getById('cart-drawer-btn')!;
+      const currencyToggle = dom.getById('currency-dropdown-toggle')!;
+
+      assert.equal(cartBtn.getAttribute('aria-label'), 'View Cart');
+      assert.ok(cartBtn.textContent.includes(formatPrice(90, 'USD')));
+      assert.ok(cartBtn.textContent.includes('2'));
+
+      // Switch UI currency USD -> ZAR without changing USD cart total
+      await dom.click(currencyToggle);
+      await dom.click(dom.getById('curr-select-ZAR')!);
+      assert.ok(currencyToggle.textContent.includes('ZAR'));
+      assert.ok(
+        cartBtn.textContent.includes(formatPrice(90, 'USD')),
+        'USD cart total must stay USD when UI currency switches to ZAR'
+      );
+      assert.equal(cartBtn.textContent.includes(formatPrice(90, 'ZAR')), false);
+
+      // Switch UI currency ZAR -> EUR
+      await dom.click(currencyToggle);
+      await dom.click(dom.getById('curr-select-EUR')!);
+      assert.ok(currencyToggle.textContent.includes('EUR'));
+      assert.ok(cartBtn.textContent.includes(formatPrice(90, 'USD')));
+
+      // Update cart to ZAR total while UI currency is USD -> shows ZAR, never USD
+      await dom.click(currencyToggle);
+      await dom.click(dom.getById('curr-select-USD')!);
+      await React.act(async () => {
+        setCartState({ count: 3, total: { amount: '1650.00', currencyCode: 'ZAR' } });
+      });
+      assert.ok(cartBtn.textContent.includes(formatPrice(1650, 'ZAR')));
+      assert.ok(cartBtn.textContent.includes('3'));
+      assert.equal(cartBtn.textContent.includes('USD'), false);
+
+      // Switch UI currency USD -> GBP -> ZAR cart total remains ZAR
+      await dom.click(currencyToggle);
+      await dom.click(dom.getById('curr-select-GBP')!);
+      assert.ok(currencyToggle.textContent.includes('GBP'));
+      assert.ok(cartBtn.textContent.includes(formatPrice(1650, 'ZAR')));
+      assert.equal(cartBtn.textContent.includes('GBP'), false);
+    } finally {
+      await dom.cleanup();
+    }
+  });
 });
+
 

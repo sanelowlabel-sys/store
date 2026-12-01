@@ -4521,7 +4521,7 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
           currency: 'USD',
           onSelectCurrency: () => {},
           cartCount: 0,
-          cartTotalAmount: 0,
+          cartTotal: null,
           wishlistCount: 0,
           onOpenCart: () => {},
           onOpenWishlist: () => {},
