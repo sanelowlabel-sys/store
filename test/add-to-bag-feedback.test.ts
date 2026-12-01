@@ -2147,19 +2147,20 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         assert.equal(quickViewCalls, 0, 'Quick-add must not open ProductPage');
         assert.equal(wrapperClicks, 0, 'Quick-add must stop propagation');
 
-        // Both Card A and Card B reflect shared coordinator pending state
+        // Initiating Card A shows Adding… + aria-busy; Sibling Card B stays disabled with normal Add to Bag label
         assert.equal(btnA.disabled, true);
         assert.equal(btnA.getAttribute('aria-busy'), 'true');
         assert.ok(btnA.textContent.includes('Adding…'));
         assert.equal(btnA.textContent.includes('Added to Bag'), false);
 
-        assert.equal(btnB.disabled, true, 'Other cards in grid must respect shared pending state');
-        assert.equal(btnB.getAttribute('aria-busy'), 'true');
-        assert.ok(btnB.textContent.includes('Adding…'));
+        assert.equal(btnB.disabled, true, 'Other cards in grid must remain disabled during shared pending state');
+        assert.equal(btnB.getAttribute('aria-busy'), null, 'Sibling cards must not set aria-busy');
+        assert.equal(btnB.textContent.includes('Adding…'), false, 'Sibling cards must not display Adding…');
+        assert.ok(btnB.textContent.includes('Add to Bag'), 'Sibling cards must keep Add to Bag label');
         await dom.click(btnB);
         assert.equal(capturedAdds.length, 1, 'Pending Card B must block add submission');
 
-        // Confirmed resolution -> ONLY Card A shows Added to Bag; Card B returns to Add to Bag
+        // Confirmed resolution -> ONLY Card A shows Added to Bag; Card B unlocks cleanly with Add to Bag
         await React.act(async () => {
           deferredAdd.resolve({ cart: updatedCart, userErrors: [] });
           await deferredAdd.promise;
@@ -2172,6 +2173,7 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         assert.equal(dom.getActiveConfirmationTimerCount(), 1);
 
         assert.equal(btnB.disabled, false);
+        assert.equal(btnB.getAttribute('aria-busy'), null);
         assert.equal(btnB.textContent.includes('Added to Bag'), false);
         assert.ok(btnB.textContent.includes('Add to Bag'));
 
@@ -2183,9 +2185,28 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
       }
     }
 
-    // C: Home-style multi-card grid wired with coordinator shares pending state cleanly
+    // C: Home-style multi-card grid (with available + unavailable siblings) shares lock cleanly on success & failure
     {
-      const deferredHome = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      const prodUnavailable = makeProduct({
+        id: 'gid://shopify/Product/prod-soldout',
+        handle: 'sold-out-piece',
+        title: 'Sold Out Piece',
+        availableForSale: false,
+        variants: [
+          {
+            id: 'gid://shopify/ProductVariant/var-soldout',
+            title: 'One Size / Black',
+            availableForSale: false,
+            sku: 'SNL-SO-1',
+            price: { amount: '55.00', currencyCode: 'USD' },
+            compareAtPrice: null,
+            selectedOptions: [],
+          },
+        ],
+      });
+
+      const deferredHome1 = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      const deferredHome2 = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
       let homeCalls = 0;
 
       const coord = createStoreCartCheckoutCoordinator({
@@ -2193,7 +2214,7 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         getOrCreateCart: async () => initialCart,
         addLines: async () => {
           homeCalls += 1;
-          return deferredHome.promise;
+          return homeCalls === 1 ? deferredHome1.promise : deferredHome2.promise;
         },
         updateLine: async () => ({ cart: initialCart }),
         removeLine: async () => ({ cart: initialCart }),
@@ -2218,7 +2239,7 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         return React.createElement(
           'div',
           null,
-          [prodA, prodB].map((prod) =>
+          [prodA, prodB, prodUnavailable].map((prod) =>
             React.createElement(ProductCard, {
               key: prod.id,
               product: prod,
@@ -2241,22 +2262,67 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
       try {
         const btnA = dom.getById(`product-card-add-btn-${prodA.id}`)!;
         const btnB = dom.getById(`product-card-add-btn-${prodB.id}`)!;
+        const btnSoldOut = dom.getById(`product-card-add-btn-${prodUnavailable.id}`)!;
 
+        // 1. Confirmed attempt on Card B
         await dom.click(btnB);
         assert.equal(homeCalls, 1);
-        assert.equal(btnA.disabled, true);
-        assert.ok(btnA.textContent.includes('Adding…'));
+
         assert.equal(btnB.disabled, true);
+        assert.equal(btnB.getAttribute('aria-busy'), 'true');
         assert.ok(btnB.textContent.includes('Adding…'));
 
+        assert.equal(btnA.disabled, true);
+        assert.equal(btnA.getAttribute('aria-busy'), null);
+        assert.equal(btnA.textContent.includes('Adding…'), false);
+        assert.ok(btnA.textContent.includes('Add to Bag'));
+
+        assert.equal(btnSoldOut.disabled, true);
+        assert.equal(btnSoldOut.getAttribute('aria-busy'), null);
+        assert.equal(btnSoldOut.textContent.includes('Adding…'), false);
+        assert.ok(btnSoldOut.textContent.includes('Unavailable'));
+
+        // Attempting sibling while pending submits nothing
+        await dom.click(btnA);
+        assert.equal(homeCalls, 1);
+
         await React.act(async () => {
-          deferredHome.resolve({ cart: updatedCart, userErrors: [] });
-          await deferredHome.promise;
+          deferredHome1.resolve({ cart: updatedCart, userErrors: [] });
+          await deferredHome1.promise;
         });
 
         assert.ok(btnB.textContent.includes('Added to Bag'));
+        assert.equal(btnB.disabled, false);
+        assert.equal(btnA.disabled, false);
         assert.equal(btnA.textContent.includes('Added to Bag'), false);
         assert.ok(btnA.textContent.includes('Add to Bag'));
+        assert.equal(btnSoldOut.disabled, true);
+        assert.ok(btnSoldOut.textContent.includes('Unavailable'));
+
+        // 2. Failed attempt on Card A -> ONLY Card A gets inline error; Card B unlocks cleanly
+        await dom.click(btnA);
+        assert.equal(homeCalls, 2);
+        assert.equal(btnA.disabled, true);
+        assert.equal(btnA.getAttribute('aria-busy'), 'true');
+        assert.ok(btnA.textContent.includes('Adding…'));
+        assert.equal(btnB.disabled, true);
+        assert.equal(btnB.getAttribute('aria-busy'), null);
+        assert.equal(btnB.textContent.includes('Adding…'), false);
+
+        await React.act(async () => {
+          deferredHome2.resolve({ cart: initialCart, userErrors: [{ message: 'Sold out' }] });
+          await deferredHome2.promise;
+        });
+
+        assert.equal(btnA.disabled, false);
+        assert.equal(btnA.getAttribute('aria-busy'), null);
+        assert.equal(btnB.disabled, false);
+        assert.equal(btnB.getAttribute('aria-busy'), null);
+        const alerts = dom.getByRole('alert');
+        assert.equal(alerts.length, 1);
+        assert.equal(alerts[0].id, `product-card-add-error-${prodA.id}`);
+        assert.equal(alerts[0].textContent, ADD_TO_BAG_ERROR_MESSAGE);
+        assert.equal(btnB.getAttribute('aria-describedby'), null);
       } finally {
         await dom.cleanup();
       }
@@ -2540,13 +2606,16 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         });
         assert.equal(dom.getById(`product-card-add-btn-${prodA.id}`), null);
 
-        // Clear filter -> remounts card while coordinator add is STILL unresolved
+        // Clear filter -> remounts card while coordinator add is STILL unresolved:
+        // Remounted card lacks local ownership -> stays disabled by shared lock without claiming Adding… or aria-busy
         await React.act(async () => {
           setShowCard(true);
         });
         const remountedBtn = dom.getById(`product-card-add-btn-${prodA.id}`)!;
         assert.equal(remountedBtn.disabled, true);
-        assert.ok(remountedBtn.textContent.includes('Adding…'));
+        assert.equal(remountedBtn.getAttribute('aria-busy'), null);
+        assert.equal(remountedBtn.textContent.includes('Adding…'), false);
+        assert.ok(remountedBtn.textContent.includes('Add to Bag'));
         await dom.click(remountedBtn);
         assert.equal(filterAddCalls, 1);
 
@@ -2648,7 +2717,9 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         });
         const swappedBtn = dom.getById(`product-card-add-btn-${prodB.id}`)!;
         assert.equal(swappedBtn.disabled, true);
-        assert.ok(swappedBtn.textContent.includes('Adding…'));
+        assert.equal(swappedBtn.getAttribute('aria-busy'), null);
+        assert.equal(swappedBtn.textContent.includes('Adding…'), false);
+        assert.ok(swappedBtn.textContent.includes('Add to Bag'));
 
         await React.act(async () => {
           deferredSwap.resolve({ success: true, cart: makeCart() });
