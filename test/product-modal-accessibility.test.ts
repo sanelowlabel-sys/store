@@ -2210,6 +2210,168 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
       await dom.cleanup();
     }
   });
+
+  it('15. CustomerPortalModal StrictMode lifecycle: closed -> open -> closed -> reopen, tab persistence while open, initialTab initialization on reopen, and callbacks', async () => {
+    const prod = makeProduct();
+    const addedProducts: Product[] = [];
+    const removedProducts: Product[] = [];
+    let closeCalls = 0;
+
+    let setPortalOpen!: React.Dispatch<React.SetStateAction<boolean>>;
+    let setInitialTab!: React.Dispatch<React.SetStateAction<'account' | 'wishlist'>>;
+    let bumpHostRender!: React.Dispatch<React.SetStateAction<number>>;
+
+    function PortalLifecycleHost() {
+      const [isOpen, setIsOpen] = React.useState(false);
+      const [initialTab, setInitTab] = React.useState<'account' | 'wishlist'>('account');
+      const [, setTick] = React.useState(0);
+
+      setPortalOpen = setIsOpen;
+      setInitialTab = setInitTab;
+      bumpHostRender = setTick;
+
+      return React.createElement(CustomerPortalModal, {
+        isOpen,
+        onClose: () => {
+          closeCalls += 1;
+          setIsOpen(false);
+        },
+        savedProducts: [prod],
+        currency: 'USD',
+        initialTab,
+        onAddToCart: (p) => addedProducts.push(p),
+        onRemoveFromWishlist: (p) => removedProducts.push(p),
+        customerAccountUrl: '',
+      });
+    }
+
+    const capturedErrors: string[] = [];
+    const capturedWarnings: string[] = [];
+    const origConsoleError = console.error;
+    const origConsoleWarn = console.warn;
+    console.error = (...args: unknown[]) => {
+      capturedErrors.push(args.map(String).join(' '));
+      origConsoleError(...args);
+    };
+    console.warn = (...args: unknown[]) => {
+      capturedWarnings.push(args.map(String).join(' '));
+      origConsoleWarn(...args);
+    };
+
+    const dom = await mountTestDom(() => React.createElement(PortalLifecycleHost), {
+      strictMode: true,
+    });
+
+    try {
+      const isAccountBodyVisible = () =>
+        findElements(dom.doc.body, (el) =>
+          el.textContent.includes('Configuration Notice — Hosted Customer Accounts')
+        ).length > 0;
+      const isWishlistBodyVisible = () =>
+        findElements(dom.doc.body, (el) =>
+          el.textContent.includes('Wishlist items are saved locally in your browser')
+        ).length > 0;
+
+      // 1. Starts closed
+      assert.equal(dom.getById('customer-portal-dialog'), null);
+
+      // 2. Open 1 (initialTab='account'): initializes to account tab
+      await React.act(async () => {
+        setPortalOpen(true);
+      });
+      assert.ok(dom.getById('customer-portal-dialog'));
+      assert.equal(isAccountBodyVisible(), true);
+      assert.equal(isWishlistBodyVisible(), false);
+
+      // Switch to Saved Merch (wishlist) tab
+      await dom.click(dom.getButtonsByText('Saved Merch')[0]);
+      assert.equal(isWishlistBodyVisible(), true);
+      assert.equal(isAccountBodyVisible(), false);
+
+      // Ordinary parent rerender while open must preserve selected wishlist tab
+      await React.act(async () => {
+        bumpHostRender((n) => n + 1);
+      });
+      assert.equal(isWishlistBodyVisible(), true);
+      assert.equal(isAccountBodyVisible(), false);
+
+      // 3. Close -> unmounts inner content
+      await React.act(async () => {
+        setPortalOpen(false);
+      });
+      assert.equal(dom.getById('customer-portal-dialog'), null);
+
+      // 4. Reopen with latest initialTab='wishlist' -> initializes to wishlist
+      await React.act(async () => {
+        setInitialTab('wishlist');
+        setPortalOpen(true);
+      });
+      assert.ok(dom.getById('customer-portal-dialog'));
+      assert.equal(isWishlistBodyVisible(), true);
+      assert.equal(isAccountBodyVisible(), false);
+
+      // User selects account tab while open
+      await dom.click(dom.getButtonsByText('Shopify Account & Orders')[0]);
+      assert.equal(isAccountBodyVisible(), true);
+      assert.equal(isWishlistBodyVisible(), false);
+
+      // Changing initialTab while open must NOT override the user-selected tab
+      await React.act(async () => {
+        setInitialTab('account');
+      });
+      await React.act(async () => {
+        setInitialTab('wishlist');
+      });
+      assert.equal(isAccountBodyVisible(), true);
+      assert.equal(isWishlistBodyVisible(), false);
+
+      // 5. Close and reopen with initialTab='account' -> resets cleanly to account
+      await React.act(async () => {
+        setInitialTab('account');
+        setPortalOpen(false);
+      });
+      assert.equal(dom.getById('customer-portal-dialog'), null);
+
+      await React.act(async () => {
+        setPortalOpen(true);
+      });
+      assert.ok(dom.getById('customer-portal-dialog'));
+      assert.equal(isAccountBodyVisible(), true);
+      assert.equal(isWishlistBodyVisible(), false);
+
+      // 6. After reopening, switching to Saved Merch and triggering Add, Remove, and Close invokes callbacks with expected args
+      await dom.click(dom.getButtonsByText('Saved Merch')[0]);
+      assert.equal(isWishlistBodyVisible(), true);
+
+      await dom.click(dom.getButtonsByText('Add')[0]);
+      assert.equal(addedProducts.length, 1);
+      assert.equal(addedProducts[0].id, prod.id);
+
+      await dom.click(dom.getByAriaLabel('Remove')!);
+      assert.equal(removedProducts.length, 1);
+      assert.equal(removedProducts[0].id, prod.id);
+
+      await dom.click(dom.getByAriaLabel('Close dialog')!);
+      assert.equal(closeCalls, 1);
+      assert.equal(dom.getById('customer-portal-dialog'), null);
+
+      // Runtime silence alone does not prove Rules-of-Hooks compliance (enforced structurally by unconditional hooks in CustomerPortalModalContent),
+      // but no hook-order errors or React warnings may occur during StrictMode open/close/reopen cycles.
+      const combinedLogs = [...capturedErrors, ...capturedWarnings].join('\n');
+      assert.doesNotMatch(
+        combinedLogs,
+        /hook|Rendered more hooks|Rendered fewer hooks|Invalid hook call/i,
+        `Unexpected React hook error/warning: ${combinedLogs}`
+      );
+      assert.equal(capturedErrors.length, 0, `Unexpected console.error: ${capturedErrors.join(' | ')}`);
+      assert.equal(capturedWarnings.length, 0, `Unexpected console.warn: ${capturedWarnings.join(' | ')}`);
+    } finally {
+      console.error = origConsoleError;
+      console.warn = origConsoleWarn;
+      await dom.cleanup();
+    }
+  });
 });
+
 
 
