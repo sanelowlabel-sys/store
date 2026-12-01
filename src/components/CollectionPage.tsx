@@ -1,6 +1,7 @@
 import React, { useMemo } from 'react';
 import { ChevronRight, Layers, ArrowLeft } from 'lucide-react';
 import { Product, ShopifyCollection, ShopifyVariant } from '../types';
+import { type AddToCartResult } from '../lib/checkout-prep';
 import { ProductCard } from './ProductCard';
 
 export interface CollectionPageProps {
@@ -9,7 +10,11 @@ export interface CollectionPageProps {
   isWishlisted: (id: string) => boolean;
   onToggleWishlist: (product: Product) => void;
   onQuickView: (product: Product) => void;
-  onAddToCart?: (product: Product, variant: ShopifyVariant) => void;
+  onAddToCart?: (
+    product: Product,
+    variant: ShopifyVariant
+  ) => AddToCartResult | Promise<AddToCartResult>;
+  isAddToCartPending?: boolean;
   onBackToHome: () => void;
 }
 
@@ -20,6 +25,7 @@ export const CollectionPage: React.FC<CollectionPageProps> = ({
   onToggleWishlist,
   onQuickView,
   onAddToCart,
+  isAddToCartPending = false,
   onBackToHome,
 }) => {
   const collectionProducts = useMemo(() => {
@@ -113,6 +119,7 @@ export const CollectionPage: React.FC<CollectionPageProps> = ({
                 onSelect={(p) => onQuickView(p)}
                 onQuickView={onQuickView}
                 onAddToCart={onAddToCart ? (prod, variant) => onAddToCart(prod, variant) : undefined}
+                isAddToCartPending={isAddToCartPending}
                 onToggleWishlist={onToggleWishlist}
                 isWishlisted={isWishlisted(product.id)}
               />

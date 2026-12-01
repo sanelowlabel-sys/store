@@ -1,7 +1,12 @@
-import React, { useState, useMemo } from 'react';
-import { Heart, ShoppingBag, Eye, Star, Check } from 'lucide-react';
+import React, { useState, useMemo, useEffect, useRef, useCallback } from 'react';
+import { Heart, ShoppingBag, Eye, Star, Check, AlertCircle, Loader2 } from 'lucide-react';
 import { Product, ShopifyVariant, ProductColor } from '../types';
 import { formatPrice } from '../lib/shopify';
+import {
+  ADD_TO_BAG_ERROR_MESSAGE,
+  isConfirmedAddToCartResult,
+  type AddToCartResult,
+} from '../lib/checkout-prep';
 
 interface ProductCardProps {
   product: Product;
@@ -9,7 +14,11 @@ interface ProductCardProps {
   isWishlisted: boolean;
   onToggleWishlist: (product: Product) => void;
   onQuickView: (product: Product) => void;
-  onAddToCart?: (product: Product, variant: ShopifyVariant) => void;
+  onAddToCart?: (
+    product: Product,
+    variant: ShopifyVariant
+  ) => AddToCartResult | Promise<AddToCartResult>;
+  isAddToCartPending?: boolean;
   onSelect?: (product: Product) => void;
   priority?: boolean;
 }
@@ -21,16 +30,30 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   onToggleWishlist,
   onQuickView,
   onAddToCart,
+  isAddToCartPending = false,
   priority = false,
 }) => {
+  const [trackedProductId, setTrackedProductId] = useState<string>(product.id);
   const [selectedSize, setSelectedSize] = useState<string>(
     product.sizes.length > 0 ? product.sizes[0] : ''
   );
   const [selectedColor, setSelectedColor] = useState<ProductColor | undefined>(
     product.colors && product.colors.length > 0 ? product.colors[0] : undefined
   );
+  const [pendingAddCount, setPendingAddCount] = useState(0);
   const [isAddedRecently, setIsAddedRecently] = useState(false);
+  const [addError, setAddError] = useState<string | null>(null);
   const [isHovered, setIsHovered] = useState(false);
+
+  if (product.id !== trackedProductId) {
+    setTrackedProductId(product.id);
+    setSelectedSize(product.sizes.length > 0 ? product.sizes[0] : '');
+    setSelectedColor(
+      product.colors && product.colors.length > 0 ? product.colors[0] : undefined
+    );
+    setIsAddedRecently(false);
+    setAddError(null);
+  }
 
   // Map chosen options to the exact Shopify variant
   const selectedVariant = useMemo(() => {
@@ -54,6 +77,51 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     return exactMatch || product.variants[0];
   }, [product.variants, selectedSize, selectedColor]);
 
+  const selectionKey = `${product.id}::${selectedVariant?.id ?? ''}::${selectedSize}::${selectedColor?.name ?? ''}`;
+  const [trackedSelectionKey, setTrackedSelectionKey] = useState<string>(selectionKey);
+
+  // Changing selection invalidates stale confirmation/error feedback without releasing pending-operation ownership.
+  if (selectionKey !== trackedSelectionKey) {
+    setTrackedSelectionKey(selectionKey);
+    setIsAddedRecently(false);
+    setAddError(null);
+  }
+
+  const isMountedRef = useRef(true);
+  const localInFlightCountRef = useRef(0);
+  const externalPendingRef = useRef(Boolean(isAddToCartPending));
+  externalPendingRef.current = Boolean(isAddToCartPending);
+  const feedbackEpochRef = useRef(0);
+  const activeSelectionKeyRef = useRef(selectionKey);
+  const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  const isAdding = Boolean(isAddToCartPending) || pendingAddCount > 0;
+
+  const clearAddedTimer = useCallback(() => {
+    if (addedTimerRef.current) {
+      clearTimeout(addedTimerRef.current);
+      addedTimerRef.current = null;
+    }
+  }, []);
+
+  useEffect(() => {
+    isMountedRef.current = true;
+    return () => {
+      isMountedRef.current = false;
+      feedbackEpochRef.current += 1;
+      clearAddedTimer();
+    };
+  }, [clearAddedTimer]);
+
+  useEffect(() => {
+    activeSelectionKeyRef.current = selectionKey;
+    feedbackEpochRef.current += 1;
+    clearAddedTimer();
+    return () => {
+      clearAddedTimer();
+    };
+  }, [selectionKey, clearAddedTimer]);
+
   const isVariantAvailable = selectedVariant ? selectedVariant.availableForSale : product.availableForSale;
 
   const currentPriceAmount = selectedVariant
@@ -71,16 +139,82 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     ? Math.round(((comparePriceAmount! - currentPriceAmount) / comparePriceAmount!) * 100)
     : 0;
 
-  const handleQuickAdd = (e: React.MouseEvent) => {
+  const handleQuickAdd = async (e: React.MouseEvent<HTMLButtonElement>) => {
+    e.preventDefault();
     e.stopPropagation();
-    if (!selectedVariant || !isVariantAvailable) return;
 
-    if (onAddToCart) {
-      onAddToCart(product, selectedVariant);
+    if (
+      !selectedVariant ||
+      !isVariantAvailable ||
+      localInFlightCountRef.current > 0 ||
+      externalPendingRef.current
+    ) {
+      return;
     }
-    setIsAddedRecently(true);
-    setTimeout(() => setIsAddedRecently(false), 1600);
+
+    if (!onAddToCart) {
+      setIsAddedRecently(false);
+      setAddError(ADD_TO_BAG_ERROR_MESSAGE);
+      return;
+    }
+
+    const capturedProduct = product;
+    const capturedVariant = selectedVariant;
+    const capturedSelectionKey = selectionKey;
+    const capturedFeedbackEpoch = feedbackEpochRef.current;
+
+    localInFlightCountRef.current += 1;
+    clearAddedTimer();
+    setPendingAddCount((count) => count + 1);
+    setIsAddedRecently(false);
+    setAddError(null);
+
+    let confirmed = false;
+    try {
+      const result = await onAddToCart(capturedProduct, capturedVariant);
+      confirmed = isConfirmedAddToCartResult(result);
+    } catch {
+      confirmed = false;
+    } finally {
+      localInFlightCountRef.current = Math.max(0, localInFlightCountRef.current - 1);
+      if (isMountedRef.current) {
+        setPendingAddCount((count) => Math.max(0, count - 1));
+      }
+    }
+
+    if (!isMountedRef.current) {
+      return;
+    }
+
+    const selectionMatches =
+      feedbackEpochRef.current === capturedFeedbackEpoch &&
+      activeSelectionKeyRef.current === capturedSelectionKey;
+
+    if (!selectionMatches) {
+      return;
+    }
+
+    if (confirmed) {
+      setIsAddedRecently(true);
+      setAddError(null);
+      addedTimerRef.current = setTimeout(() => {
+        if (
+          !isMountedRef.current ||
+          feedbackEpochRef.current !== capturedFeedbackEpoch ||
+          activeSelectionKeyRef.current !== capturedSelectionKey
+        ) {
+          return;
+        }
+        addedTimerRef.current = null;
+        setIsAddedRecently(false);
+      }, 1600);
+    } else {
+      setIsAddedRecently(false);
+      setAddError(ADD_TO_BAG_ERROR_MESSAGE);
+    }
   };
+
+  const addErrorId = `product-card-add-error-${product.id}`;
 
   const primaryImage = product.images[0] || 'https://images.unsplash.com/photo-1558769132-cb1aea458c5e?auto=format&fit=crop&w=800&q=80';
   const hoverImage = product.images[1] || primaryImage;
@@ -328,19 +462,29 @@ export const ProductCard: React.FC<ProductCardProps> = ({
 
           {/* Add to Bag CTA */}
           <button
+            id={`product-card-add-btn-${product.id}`}
             type="button"
             onClick={handleQuickAdd}
-            disabled={!isVariantAvailable}
-            className={`w-full py-2.5 px-3 rounded-xl text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-all cursor-pointer shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none ${
+            disabled={!isVariantAvailable || isAdding}
+            aria-busy={isAdding || undefined}
+            aria-describedby={addError ? addErrorId : undefined}
+            className={`w-full py-2.5 px-3 rounded-xl text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none ${
               !isVariantAvailable
                 ? 'bg-slate-100 text-[#64748b] cursor-not-allowed border border-[#e2e8f0]'
+                : isAdding
+                ? 'bg-red-600/85 text-white cursor-not-allowed'
                 : isAddedRecently
-                ? 'bg-emerald-600 text-white'
-                : 'bg-red-600 hover:bg-[#b91c1c] text-white'
+                ? 'bg-emerald-600 text-white cursor-pointer'
+                : 'bg-red-600 hover:bg-[#b91c1c] text-white cursor-pointer'
             }`}
           >
             {!isVariantAvailable ? (
               <span>Unavailable</span>
+            ) : isAdding ? (
+              <>
+                <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
+                <span>Adding…</span>
+              </>
             ) : isAddedRecently ? (
               <>
                 <Check className="w-4 h-4" />
@@ -353,6 +497,18 @@ export const ProductCard: React.FC<ProductCardProps> = ({
               </>
             )}
           </button>
+
+          {addError && (
+            <div
+              id={addErrorId}
+              role="alert"
+              aria-live="assertive"
+              className="mt-2 p-2.5 rounded-xl bg-red-50 border border-red-200 text-[11px] text-red-800 font-medium flex items-center gap-1.5"
+            >
+              <AlertCircle className="w-3.5 h-3.5 text-red-600 shrink-0" aria-hidden="true" />
+              <span>{addError}</span>
+            </div>
+          )}
         </div>
       </div>
     </div>
