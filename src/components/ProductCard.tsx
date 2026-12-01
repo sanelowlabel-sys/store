@@ -40,7 +40,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const [selectedColor, setSelectedColor] = useState<ProductColor | undefined>(
     product.colors && product.colors.length > 0 ? product.colors[0] : undefined
   );
-  const [pendingAddCount, setPendingAddCount] = useState(0);
+  const [pendingAttempt, setPendingAttempt] = useState<{
+    count: number;
+    productId: string | null;
+  }>({ count: 0, productId: null });
   const [isAddedRecently, setIsAddedRecently] = useState(false);
   const [addError, setAddError] = useState<string | null>(null);
   const [isHovered, setIsHovered] = useState(false);
@@ -95,7 +98,9 @@ export const ProductCard: React.FC<ProductCardProps> = ({
   const activeSelectionKeyRef = useRef(selectionKey);
   const addedTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
 
-  const isAdding = Boolean(isAddToCartPending) || pendingAddCount > 0;
+  // Shared lock disables quick-add globally during an unresolved add, while visual progress stays local to the initiating card.
+  const isPendingLocked = Boolean(isAddToCartPending) || pendingAttempt.count > 0;
+  const isLocallyAdding = pendingAttempt.count > 0 && pendingAttempt.productId === product.id;
 
   const clearAddedTimer = useCallback(() => {
     if (addedTimerRef.current) {
@@ -165,7 +170,10 @@ export const ProductCard: React.FC<ProductCardProps> = ({
 
     localInFlightCountRef.current += 1;
     clearAddedTimer();
-    setPendingAddCount((count) => count + 1);
+    setPendingAttempt((prev) => ({
+      count: prev.count + 1,
+      productId: capturedProduct.id,
+    }));
     setIsAddedRecently(false);
     setAddError(null);
 
@@ -178,7 +186,13 @@ export const ProductCard: React.FC<ProductCardProps> = ({
     } finally {
       localInFlightCountRef.current = Math.max(0, localInFlightCountRef.current - 1);
       if (isMountedRef.current) {
-        setPendingAddCount((count) => Math.max(0, count - 1));
+        setPendingAttempt((prev) => {
+          const nextCount = Math.max(0, prev.count - 1);
+          return {
+            count: nextCount,
+            productId: nextCount === 0 ? null : prev.productId,
+          };
+        });
       }
     }
 
@@ -465,14 +479,16 @@ export const ProductCard: React.FC<ProductCardProps> = ({
             id={`product-card-add-btn-${product.id}`}
             type="button"
             onClick={handleQuickAdd}
-            disabled={!isVariantAvailable || isAdding}
-            aria-busy={isAdding || undefined}
+            disabled={!isVariantAvailable || isPendingLocked}
+            aria-busy={isLocallyAdding || undefined}
             aria-describedby={addError ? addErrorId : undefined}
             className={`w-full py-2.5 px-3 rounded-xl text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none ${
               !isVariantAvailable
                 ? 'bg-slate-100 text-[#64748b] cursor-not-allowed border border-[#e2e8f0]'
-                : isAdding
+                : isLocallyAdding
                 ? 'bg-red-600/85 text-white cursor-not-allowed'
+                : isPendingLocked
+                ? 'bg-red-600/65 text-white cursor-not-allowed'
                 : isAddedRecently
                 ? 'bg-emerald-600 text-white cursor-pointer'
                 : 'bg-red-600 hover:bg-[#b91c1c] text-white cursor-pointer'
@@ -480,7 +496,7 @@ export const ProductCard: React.FC<ProductCardProps> = ({
           >
             {!isVariantAvailable ? (
               <span>Unavailable</span>
-            ) : isAdding ? (
+            ) : isLocallyAdding ? (
               <>
                 <Loader2 className="w-3.5 h-3.5 animate-spin motion-reduce:animate-none" />
                 <span>Adding…</span>
