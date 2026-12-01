@@ -4,7 +4,9 @@ import fs from 'node:fs';
 import path from 'node:path';
 import React from 'react';
 import { CartDrawer } from '../src/components/CartDrawer';
+import { CollectionPage } from '../src/components/CollectionPage';
 import { CustomerPortalModal } from '../src/components/CustomerPortalModal';
+import { ProductCard } from '../src/components/ProductCard';
 import { ProductModal } from '../src/components/ProductModal';
 import { ProductPage } from '../src/components/ProductPage';
 import { WishlistDrawer } from '../src/components/WishlistDrawer';
@@ -2040,6 +2042,623 @@ describe('Add-to-Bag Confirmed Async Feedback Contract & Regression Suite', () =
         )[0];
         await dom.click(closePortalBtn);
         assert.equal(dom.getByRole('dialog').length, 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+
+  it('8. ProductCard quick-add propagates AddToCartResult across Home & CollectionPage, guards rapid mouse/keyboard activation, and shares coordinator pending state', async () => {
+    const prodA = makeProduct();
+    const prodB = makeSecondProduct();
+    const initialCart = makeCart();
+    const updatedCart = makeCart({ totalQuantity: 2 });
+
+    // A: Source wiring check for App and CollectionPage
+    const appSource = fs.readFileSync(path.resolve('src/App.tsx'), 'utf-8');
+    assert.ok(
+      appSource.includes('<CollectionPage') && appSource.includes('isAddToCartPending={cartState.isAddPending}'),
+      'App must pass isAddToCartPending={cartState.isAddPending} to CollectionPage and ProductCard'
+    );
+    const collectionPageSource = fs.readFileSync(path.resolve('src/components/CollectionPage.tsx'), 'utf-8');
+    assert.ok(collectionPageSource.includes('isConfirmedAddToCartResult') === false);
+    assert.ok(collectionPageSource.includes('isAddToCartPending={isAddToCartPending}'));
+
+    // B: Mounted CollectionPage + Coordinator end-to-end quick-add flow
+    {
+      const deferredAdd = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      const capturedAdds: Array<{ merchandiseId: string; quantity: number }> = [];
+      let quickViewCalls = 0;
+      let wrapperClicks = 0;
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async (_cartId, lines) => {
+          capturedAdds.push(...lines);
+          return deferredAdd.promise;
+        },
+        updateLine: async () => ({ cart: initialCart }),
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        initialCart,
+      });
+
+      function CollectionHost() {
+        const [cartState, setCartState] = React.useState(() => coord.getState());
+        React.useEffect(() => coord.subscribe(setCartState), []);
+
+        const handleAdd = async (prod: Product, variant: ShopifyVariant): Promise<AddToCartResult> => {
+          const cart = await coord.addToCart({
+            productTitle: prod.title,
+            variantId: variant.id,
+            variantTitle: variant.title,
+            quantity: 1,
+          });
+          return cart ? { success: true, cart } : { success: false };
+        };
+
+        return React.createElement(
+          'div',
+          { onClick: () => { wrapperClicks += 1; } },
+          React.createElement(CollectionPage, {
+            collection: {
+              id: 'gid://shopify/Collection/col-1',
+              title: 'Core Capsule',
+              handle: 'core-capsule',
+              description: 'Official tour pieces.',
+              products: [prodA, prodB],
+            },
+            currency: 'USD',
+            isWishlisted: () => false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {
+              quickViewCalls += 1;
+            },
+            onAddToCart: handleAdd,
+            isAddToCartPending: cartState.isAddPending,
+            onBackToHome: () => {},
+          })
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(CollectionHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const btnA = dom.getById(`product-card-add-btn-${prodA.id}`)!;
+        const btnB = dom.getById(`product-card-add-btn-${prodB.id}`)!;
+        assert.ok(btnA && btnB);
+
+        // Rapid mouse + keyboard activation in one act triggers only 1 request and stops propagation
+        await React.act(async () => {
+          btnA.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+          btnA.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
+          btnA.dispatchEvent({ type: 'keydown', key: 'Enter', bubbles: true, cancelable: true });
+        });
+
+        assert.equal(capturedAdds.length, 1);
+        assert.deepEqual(capturedAdds[0], {
+          merchandiseId: 'gid://shopify/ProductVariant/var-m-black',
+          quantity: 1,
+        });
+        assert.equal(quickViewCalls, 0, 'Quick-add must not open ProductPage');
+        assert.equal(wrapperClicks, 0, 'Quick-add must stop propagation');
+
+        // Both Card A and Card B reflect shared coordinator pending state
+        assert.equal(btnA.disabled, true);
+        assert.equal(btnA.getAttribute('aria-busy'), 'true');
+        assert.ok(btnA.textContent.includes('Adding…'));
+        assert.equal(btnA.textContent.includes('Added to Bag'), false);
+
+        assert.equal(btnB.disabled, true, 'Other cards in grid must respect shared pending state');
+        assert.equal(btnB.getAttribute('aria-busy'), 'true');
+        assert.ok(btnB.textContent.includes('Adding…'));
+        await dom.click(btnB);
+        assert.equal(capturedAdds.length, 1, 'Pending Card B must block add submission');
+
+        // Confirmed resolution -> ONLY Card A shows Added to Bag; Card B returns to Add to Bag
+        await React.act(async () => {
+          deferredAdd.resolve({ cart: updatedCart, userErrors: [] });
+          await deferredAdd.promise;
+        });
+
+        assert.equal(btnA.disabled, false);
+        assert.equal(btnA.getAttribute('aria-busy'), null);
+        assert.ok(btnA.textContent.includes('Added to Bag'));
+        assert.equal(dom.getByRole('alert').length, 0);
+        assert.equal(dom.getActiveConfirmationTimerCount(), 1);
+
+        assert.equal(btnB.disabled, false);
+        assert.equal(btnB.textContent.includes('Added to Bag'), false);
+        assert.ok(btnB.textContent.includes('Add to Bag'));
+
+        await dom.runConfirmationTimers();
+        assert.equal(btnA.textContent.includes('Added to Bag'), false);
+        assert.ok(btnA.textContent.includes('Add to Bag'));
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // C: Home-style multi-card grid wired with coordinator shares pending state cleanly
+    {
+      const deferredHome = createDeferred<{ cart: ShopifyCart | null; userErrors?: Array<{ message?: string }> }>();
+      let homeCalls = 0;
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => {
+          homeCalls += 1;
+          return deferredHome.promise;
+        },
+        updateLine: async () => ({ cart: initialCart }),
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        initialCart,
+      });
+
+      function HomeGridHost() {
+        const [cartState, setCartState] = React.useState(() => coord.getState());
+        React.useEffect(() => coord.subscribe(setCartState), []);
+
+        const handleAdd = async (prod: Product, variant: ShopifyVariant): Promise<AddToCartResult> => {
+          const cart = await coord.addToCart({
+            productTitle: prod.title,
+            variantId: variant.id,
+            variantTitle: variant.title,
+            quantity: 1,
+          });
+          return cart ? { success: true, cart } : { success: false };
+        };
+
+        return React.createElement(
+          'div',
+          null,
+          [prodA, prodB].map((prod) =>
+            React.createElement(ProductCard, {
+              key: prod.id,
+              product: prod,
+              currency: 'USD',
+              isWishlisted: false,
+              onToggleWishlist: () => {},
+              onQuickView: () => {},
+              onAddToCart: handleAdd,
+              isAddToCartPending: cartState.isAddPending,
+            })
+          )
+        );
+      }
+
+      const dom = await mountDom(() => React.createElement(HomeGridHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        const btnA = dom.getById(`product-card-add-btn-${prodA.id}`)!;
+        const btnB = dom.getById(`product-card-add-btn-${prodB.id}`)!;
+
+        await dom.click(btnB);
+        assert.equal(homeCalls, 1);
+        assert.equal(btnA.disabled, true);
+        assert.ok(btnA.textContent.includes('Adding…'));
+        assert.equal(btnB.disabled, true);
+        assert.ok(btnB.textContent.includes('Adding…'));
+
+        await React.act(async () => {
+          deferredHome.resolve({ cart: updatedCart, userErrors: [] });
+          await deferredHome.promise;
+        });
+
+        assert.ok(btnB.textContent.includes('Added to Bag'));
+        assert.equal(btnA.textContent.includes('Added to Bag'), false);
+        assert.ok(btnA.textContent.includes('Add to Bag'));
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+
+  it('9. ProductCard handles failure, rejection, unconfirmed/void results, and missing callback without false success and allows deliberate retry', async () => {
+    const product = makeProduct();
+
+    const failureModes: Array<{
+      label: string;
+      invoke: () => AddToCartResult | Promise<AddToCartResult>;
+    }> = [
+      { label: 'explicit { success: false }', invoke: async () => ({ success: false }) },
+      { label: 'explicit null', invoke: async () => null },
+      { label: 'explicit false', invoke: async () => false },
+      { label: 'unconfirmed undefined (void)', invoke: async () => undefined },
+      { label: 'unconfirmed empty object', invoke: async () => ({} as AddToCartResult) },
+      {
+        label: 'rejected error with sensitive details',
+        invoke: async () => {
+          throw new Error(
+            'gid://shopify/ProductVariant/999 shpat_secret_123 https://sx71id-uy.myshopify.com/cart/c/abc'
+          );
+        },
+      },
+    ];
+
+    for (const mode of failureModes) {
+      let shouldSucceed = false;
+      let calls = 0;
+
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+            onAddToCart: () => {
+              calls += 1;
+              if (!shouldSucceed) return mode.invoke();
+              return Promise.resolve({ success: true, cart: makeCart() });
+            },
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const btn = dom.getById(`product-card-add-btn-${product.id}`)!;
+        await dom.click(btn);
+
+        assert.equal(calls, 1, `${mode.label}: must not auto-retry`);
+        assert.equal(btn.disabled, false);
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.equal(btn.textContent.includes('Adding…'), false);
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+
+        const alerts = dom.getByRole('alert');
+        assert.equal(alerts.length, 1, `${mode.label}: accessible inline alert expected`);
+        const alertEl = alerts[0];
+        assert.equal(alertEl.textContent, ADD_TO_BAG_ERROR_MESSAGE);
+        assert.equal(alertEl.getAttribute('aria-live'), 'assertive');
+        assert.equal(btn.getAttribute('aria-describedby'), alertEl.id);
+        assert.equal(alertEl.textContent.includes('gid://'), false);
+        assert.equal(alertEl.textContent.includes('shpat_'), false);
+        assert.equal(alertEl.textContent.includes('https://'), false);
+
+        // Deliberate retry succeeds and clears error
+        shouldSucceed = true;
+        await dom.click(btn);
+        assert.equal(calls, 2);
+        assert.ok(btn.textContent.includes('Added to Bag'));
+        assert.equal(dom.getByRole('alert').length, 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // Missing onAddToCart callback does not show false success
+    {
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const btn = dom.getById(`product-card-add-btn-${product.id}`)!;
+        await dom.click(btn);
+        assert.equal(btn.disabled, false);
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.equal(btn.textContent.includes('Adding…'), false);
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+        const alerts = dom.getByRole('alert');
+        assert.equal(alerts.length, 1);
+        assert.equal(alerts[0].textContent, ADD_TO_BAG_ERROR_MESSAGE);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+  });
+
+  it('10. ProductCard handles selection switch-and-back, filtering unmount/remount, product changes, and confirmation-timer cleanup without stale feedback', async () => {
+    const prodA = makeProduct();
+    const prodB = makeSecondProduct();
+
+    // A: Selection change & switch-back while pending keeps lock without reviving stale confirmation
+    {
+      const deferredM = createDeferred<AddToCartResult>();
+      const captured: Array<{ variantId: string }> = [];
+
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product: prodA,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+            onAddToCart: (_p, variant) => {
+              captured.push({ variantId: variant.id });
+              return deferredM.promise;
+            },
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const btn = dom.getById(`product-card-add-btn-${prodA.id}`)!;
+        await dom.click(btn);
+        assert.equal(captured.length, 1);
+        assert.equal(captured[0].variantId, 'gid://shopify/ProductVariant/var-m-black');
+        assert.equal(btn.disabled, true);
+        assert.ok(btn.textContent.includes('Adding…'));
+
+        // Switch away to XL / Crimson while still pending -> lock stays active
+        await dom.click(dom.getButtonsByText('XL')[0]);
+        await dom.click(
+          findElements(dom.doc.body, (el) => el.getAttribute('aria-label') === 'Select colour Crimson')[0]
+        );
+        assert.equal(btn.disabled, true);
+        assert.ok(btn.textContent.includes('Adding…'));
+        await dom.click(btn);
+        assert.equal(captured.length, 1);
+
+        // Switch back to M / Obsidian Black while STILL pending -> lock stays active
+        await dom.click(dom.getButtonsByText('M')[0]);
+        await dom.click(
+          findElements(
+            dom.doc.body,
+            (el) => el.getAttribute('aria-label') === 'Select colour Obsidian Black'
+          )[0]
+        );
+        assert.equal(btn.disabled, true);
+        assert.ok(btn.textContent.includes('Adding…'));
+        await dom.click(btn);
+        assert.equal(captured.length, 1);
+
+        // Resolve original deferred M request -> unlocks without confirming stale attempt
+        await React.act(async () => {
+          deferredM.resolve({ success: true, cart: makeCart() });
+          await deferredM.promise;
+        });
+
+        assert.equal(btn.disabled, false);
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.ok(btn.textContent.includes('Add to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // B: Confirmed Added to Bag -> switch selection -> switch back -> does NOT revive stale confirmation
+    {
+      const dom = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product: prodA,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+            onAddToCart: async () => ({ success: true, cart: makeCart() }),
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        const btn = dom.getById(`product-card-add-btn-${prodA.id}`)!;
+        await dom.click(btn);
+        assert.ok(btn.textContent.includes('Added to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 1);
+
+        // Switch to XL clears confirmation & timer
+        await dom.click(dom.getButtonsByText('XL')[0]);
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+
+        // Switch back to M keeps confirmation cleared
+        await dom.click(dom.getButtonsByText('M')[0]);
+        assert.equal(btn.textContent.includes('Added to Bag'), false);
+        assert.ok(btn.textContent.includes('Add to Bag'));
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // C: Filtering unmount & remount before coordinator completion preserves shared pending lock and leaks zero timers
+    {
+      const initialCart = makeCart();
+      const updatedCart = makeCart({ totalQuantity: 2 });
+      const deferredFilterAdd = createDeferred<{
+        cart: ShopifyCart | null;
+        userErrors?: Array<{ message?: string }>;
+      }>();
+      let filterAddCalls = 0;
+
+      const coord = createStoreCartCheckoutCoordinator({
+        fetchCart: async () => initialCart,
+        getOrCreateCart: async () => initialCart,
+        addLines: async () => {
+          filterAddCalls += 1;
+          return deferredFilterAdd.promise;
+        },
+        updateLine: async () => ({ cart: initialCart }),
+        removeLine: async () => ({ cart: initialCart }),
+        applyDiscount: async () => ({ cart: initialCart }),
+        initialCart,
+      });
+
+      let setShowCard!: (v: boolean) => void;
+
+      function FilterHost() {
+        const [cartState, setCartState] = React.useState(() => coord.getState());
+        const [showCard, setShow] = React.useState(true);
+        setShowCard = setShow;
+        React.useEffect(() => coord.subscribe(setCartState), []);
+
+        if (!showCard) return null;
+        return React.createElement(ProductCard, {
+          key: prodA.id,
+          product: prodA,
+          currency: 'USD',
+          isWishlisted: false,
+          onToggleWishlist: () => {},
+          onQuickView: () => {},
+          onAddToCart: async (p, v) => {
+            const cart = await coord.addToCart({
+              productTitle: p.title,
+              variantId: v.id,
+              variantTitle: v.title,
+              quantity: 1,
+            });
+            return cart ? { success: true, cart } : { success: false };
+          },
+          isAddToCartPending: cartState.isAddPending,
+        });
+      }
+
+      const dom = await mountDom(() => React.createElement(FilterHost), {
+        strictMode: true,
+        fakeTimers: true,
+      });
+
+      try {
+        await dom.click(dom.getById(`product-card-add-btn-${prodA.id}`)!);
+        assert.equal(filterAddCalls, 1);
+
+        // Filter out -> unmounts card while add is pending
+        await React.act(async () => {
+          setShowCard(false);
+        });
+        assert.equal(dom.getById(`product-card-add-btn-${prodA.id}`), null);
+
+        // Clear filter -> remounts card while coordinator add is STILL unresolved
+        await React.act(async () => {
+          setShowCard(true);
+        });
+        const remountedBtn = dom.getById(`product-card-add-btn-${prodA.id}`)!;
+        assert.equal(remountedBtn.disabled, true);
+        assert.ok(remountedBtn.textContent.includes('Adding…'));
+        await dom.click(remountedBtn);
+        assert.equal(filterAddCalls, 1);
+
+        // Resolve original attempt -> remounted card unlocks cleanly without showing Added to Bag
+        await React.act(async () => {
+          deferredFilterAdd.resolve({ cart: updatedCart, userErrors: [] });
+          await deferredFilterAdd.promise;
+        });
+
+        assert.equal(remountedBtn.disabled, false);
+        assert.equal(remountedBtn.textContent.includes('Added to Bag'), false);
+        assert.ok(remountedBtn.textContent.includes('Add to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await dom.cleanup();
+      }
+    }
+
+    // D: Unmounting during active confirmation timer OR pending request cleans up timers & ignores late settlement
+    {
+      const deferredUnmount = createDeferred<AddToCartResult>();
+      const domPending = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product: prodA,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+            onAddToCart: () => deferredUnmount.promise,
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        await domPending.click(domPending.getById(`product-card-add-btn-${prodA.id}`)!);
+        await domPending.unmount();
+
+        await React.act(async () => {
+          deferredUnmount.resolve({ success: true, cart: makeCart() });
+          await deferredUnmount.promise;
+        });
+        assert.equal(domPending.getActiveConfirmationTimerCount(), 0);
+      } finally {
+        await domPending.cleanup();
+      }
+
+      const domTimer = await mountDom(
+        () =>
+          React.createElement(ProductCard, {
+            product: prodA,
+            currency: 'USD',
+            isWishlisted: false,
+            onToggleWishlist: () => {},
+            onQuickView: () => {},
+            onAddToCart: async () => ({ success: true, cart: makeCart() }),
+          }),
+        { fakeTimers: true, strictMode: true }
+      );
+
+      try {
+        await domTimer.click(domTimer.getById(`product-card-add-btn-${prodA.id}`)!);
+        assert.equal(domTimer.getActiveConfirmationTimerCount(), 1);
+        await domTimer.unmount();
+        assert.equal(domTimer.getActiveConfirmationTimerCount(), 0);
+        assert.ok(domTimer.getClearedTimerCount() >= 1);
+      } finally {
+        await domTimer.cleanup();
+      }
+    }
+
+    // E: Product prop swap on reused instance while pending does not apply late feedback to new product
+    {
+      const deferredSwap = createDeferred<AddToCartResult>();
+      let setProd!: (p: Product) => void;
+
+      function SwapHost() {
+        const [prod, setP] = React.useState<Product>(prodA);
+        setProd = setP;
+        return React.createElement(ProductCard, {
+          product: prod,
+          currency: 'USD',
+          isWishlisted: false,
+          onToggleWishlist: () => {},
+          onQuickView: () => {},
+          onAddToCart: () => deferredSwap.promise,
+        });
+      }
+
+      const dom = await mountDom(() => React.createElement(SwapHost), {
+        fakeTimers: true,
+        strictMode: true,
+      });
+
+      try {
+        await dom.click(dom.getById(`product-card-add-btn-${prodA.id}`)!);
+        await React.act(async () => {
+          setProd(prodB);
+        });
+        const swappedBtn = dom.getById(`product-card-add-btn-${prodB.id}`)!;
+        assert.equal(swappedBtn.disabled, true);
+        assert.ok(swappedBtn.textContent.includes('Adding…'));
+
+        await React.act(async () => {
+          deferredSwap.resolve({ success: true, cart: makeCart() });
+          await deferredSwap.promise;
+        });
+
+        assert.equal(swappedBtn.disabled, false);
+        assert.equal(swappedBtn.textContent.includes('Added to Bag'), false);
+        assert.ok(swappedBtn.textContent.includes('Add to Bag'));
+        assert.equal(dom.getActiveConfirmationTimerCount(), 0);
       } finally {
         await dom.cleanup();
       }
