@@ -1249,6 +1249,11 @@ export function setCachedJwksForTest(jwks: ReturnType<typeof jose.createRemoteJW
   cachedJWKSUri = jwks ? uri : null;
 }
 
+export function setCachedDiscoveryForTest(discovery: OpenIdDiscoveryConfig | null) {
+  cachedDiscovery = discovery;
+  cachedDiscoveryTimestamp = discovery ? Date.now() : 0;
+}
+
 // ============================================================================
 // 4. Site URL, Redirects, Cookies & PKCE
 // ============================================================================
@@ -2948,24 +2953,69 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         secure: isSecure,
       });
 
-      // Always revoke the server-side session from Redis if the cookie is present,
-      // even if tester access has expired or been disabled!
+      // Always revoke the server-side session from Redis if a valid session cookie is present,
+      // even if custom accounts are disabled or tester access has expired/failed closed.
       const cookies = parseCookies(req);
       const sessionId = cookies[AUTH_COOKIE_NAME];
+      const hasValidTarget = Boolean(sessionId && /^[0-9a-fA-F]{64}$/.test(sessionId));
+
       let idTokenHint: string | undefined;
       let storageDeletionFailed = false;
+      let localDeletionStatus: 'confirmed_deleted' | 'failed' | 'no_target_supplied' = hasValidTarget
+        ? 'confirmed_deleted'
+        : 'no_target_supplied';
 
-      if (sessionId && /^[0-9a-fA-F]{64}$/.test(sessionId)) {
+      if (hasValidTarget && sessionId) {
+        let store: SessionStoreAdapter | null = null;
         try {
-          const store = getSessionStore();
-          const existingSession = await store.get(sessionId);
-          idTokenHint = existingSession?.idToken;
-          await store.delete(sessionId);
+          store = getSessionStore();
         } catch {
-          console.error('[Session Storage Error]: Failed to delete session on logout');
+          console.error('[Session Storage Error]: Failed to acquire session store on logout');
           storageDeletionFailed = true;
+          localDeletionStatus = 'failed';
+        }
+
+        if (store) {
+          // Optional read strictly for idTokenHint; a read failure must never prevent deletion.
+          try {
+            const existingSession = await store.get(sessionId);
+            if (typeof existingSession?.idToken === 'string' && existingSession.idToken.trim()) {
+              idTokenHint = existingSession.idToken;
+            }
+          } catch {
+            console.warn('[Session Storage Warning]: Optional session read failed on logout; attempting deletion');
+          }
+
+          try {
+            await store.delete(sessionId);
+          } catch {
+            console.error('[Session Storage Error]: Failed to delete session on logout');
+            storageDeletionFailed = true;
+            localDeletionStatus = 'failed';
+          }
         }
       }
+
+      // Must fail BEFORE disabled-account fallback or OIDC discovery whenever deletion/store fails.
+      if (storageDeletionFailed) {
+        res.statusCode = 500;
+        res.setHeader('Set-Cookie', clearSessionCookie);
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            success: false,
+            error: 'STORAGE_DELETION_FAILED',
+            message: 'Browser session cleared, but server-side session deletion failed.',
+            localSessionInvalidated: false,
+            localDeletionStatus: 'failed',
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'not_attempted',
+          })
+        );
+        return;
+      }
+
+      const localSessionInvalidated = localDeletionStatus === 'confirmed_deleted';
 
       if (!effectiveEnabled) {
         res.statusCode = 200;
@@ -2975,29 +3025,50 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           JSON.stringify({
             success: true,
             logoutUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+            localSessionInvalidated,
+            localDeletionStatus,
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'fallback_url',
           })
         );
         return;
       }
 
-      const discovery = await getOpenIdConfiguration();
-      const postLogoutUrl = `${trustedBaseUrl}/account`;
-      const shopifyLogoutUrl = new URL(discovery.end_session_endpoint);
-      if (idTokenHint) {
-        shopifyLogoutUrl.searchParams.set('id_token_hint', idTokenHint);
-      }
-      shopifyLogoutUrl.searchParams.set('post_logout_redirect_uri', postLogoutUrl);
+      // Guard both OIDC discovery and hosted logout URL construction/validation.
+      let postLogoutUrl = '';
+      let shopifyLogoutUrl: URL;
+      try {
+        const discovery = await getOpenIdConfiguration();
+        const trustedOrigin = new URL(trustedBaseUrl).origin;
+        postLogoutUrl = `${trustedOrigin}/account`;
 
-      if (storageDeletionFailed) {
-        res.statusCode = 500;
+        const allowedLogoutOrigins = new Set(['https://shopify.com', `https://${REQUIRED_STORE_DOMAIN}`]);
+        shopifyLogoutUrl = new URL(discovery.end_session_endpoint);
+        if (shopifyLogoutUrl.protocol !== 'https:' || !allowedLogoutOrigins.has(shopifyLogoutUrl.origin)) {
+          throw new Error('Unauthorized hosted logout endpoint URL');
+        }
+        if (idTokenHint) {
+          shopifyLogoutUrl.searchParams.set('id_token_hint', idTokenHint);
+        }
+        shopifyLogoutUrl.searchParams.set('post_logout_redirect_uri', postLogoutUrl);
+      } catch {
+        console.error('[Hosted Logout Error]: Hosted logout URL preparation failed after local cleanup');
+        const message = localSessionInvalidated
+          ? 'Your local session was cleared, but hosted sign-out could not be initiated right now.'
+          : 'No local session target was supplied, and hosted sign-out could not be initiated right now.';
+        res.statusCode = 502;
         res.setHeader('Set-Cookie', clearSessionCookie);
         res.setHeader('Content-Type', 'application/json');
         res.end(
           JSON.stringify({
             success: false,
-            error: 'STORAGE_DELETION_FAILED',
-            message: 'Browser session cleared, but server-side session revocation encountered an error.',
-            logoutUrl: shopifyLogoutUrl.toString(),
+            error: 'HOSTED_LOGOUT_UNAVAILABLE',
+            message,
+            localSessionInvalidated,
+            localDeletionStatus,
+            hostedLogoutCompleted: false,
+            hostedLogoutStatus: 'unavailable',
+            hostedAccountUrl: HOSTED_ACCOUNT_FALLBACK_URL,
           })
         );
         return;
@@ -3011,6 +3082,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           success: true,
           logoutUrl: shopifyLogoutUrl.toString(),
           postLogoutRedirectUri: postLogoutUrl,
+          localSessionInvalidated,
+          localDeletionStatus,
+          hostedLogoutCompleted: false,
+          hostedLogoutStatus: 'redirect_prepared',
         })
       );
       return;
