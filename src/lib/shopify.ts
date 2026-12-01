@@ -1105,8 +1105,76 @@ export async function fetchCustomerProfileData(): Promise<{
   }
 }
 
+export type LocalDeletionStatus = 'confirmed_deleted' | 'failed' | 'no_target_supplied';
+export type HostedLogoutStatus = 'redirect_prepared' | 'unavailable' | 'fallback_url' | 'not_attempted';
+
+export interface LogoutCustomerResult {
+  success: boolean;
+  logoutUrl?: string;
+  error?: string;
+  errorCode?: string;
+  localSessionInvalidated?: boolean;
+  localDeletionStatus?: LocalDeletionStatus;
+  hostedLogoutCompleted?: boolean;
+  hostedLogoutStatus?: HostedLogoutStatus;
+  hostedAccountUrl?: string;
+}
+
+const VALID_LOCAL_DELETION_STATUSES = new Set<LocalDeletionStatus>([
+  'confirmed_deleted',
+  'failed',
+  'no_target_supplied',
+]);
+
+const VALID_HOSTED_LOGOUT_STATUSES = new Set<HostedLogoutStatus>([
+  'redirect_prepared',
+  'unavailable',
+  'fallback_url',
+  'not_attempted',
+]);
+
+function extractStructuredLogoutFields(
+  payload: unknown
+): Omit<LogoutCustomerResult, 'success' | 'logoutUrl' | 'error'> {
+  if (!payload || typeof payload !== 'object' || Array.isArray(payload)) {
+    return {};
+  }
+  const obj = payload as Record<string, unknown>;
+  const fields: Omit<LogoutCustomerResult, 'success' | 'logoutUrl' | 'error'> = {};
+
+  if (typeof obj.error === 'string' && obj.error.trim()) {
+    fields.errorCode = obj.error.trim();
+  }
+  if (typeof obj.localSessionInvalidated === 'boolean') {
+    fields.localSessionInvalidated = obj.localSessionInvalidated;
+  }
+  if (
+    typeof obj.localDeletionStatus === 'string' &&
+    VALID_LOCAL_DELETION_STATUSES.has(obj.localDeletionStatus as LocalDeletionStatus)
+  ) {
+    fields.localDeletionStatus = obj.localDeletionStatus as LocalDeletionStatus;
+  }
+  if (typeof obj.hostedLogoutCompleted === 'boolean') {
+    fields.hostedLogoutCompleted = obj.hostedLogoutCompleted;
+  }
+  if (
+    typeof obj.hostedLogoutStatus === 'string' &&
+    VALID_HOSTED_LOGOUT_STATUSES.has(obj.hostedLogoutStatus as HostedLogoutStatus)
+  ) {
+    fields.hostedLogoutStatus = obj.hostedLogoutStatus as HostedLogoutStatus;
+  }
+  if (typeof obj.hostedAccountUrl === 'string' && obj.hostedAccountUrl.trim()) {
+    const trimmedUrl = obj.hostedAccountUrl.trim();
+    if (trimmedUrl.startsWith('https://')) {
+      fields.hostedAccountUrl = trimmedUrl;
+    }
+  }
+
+  return fields;
+}
+
 // Log customer out
-export async function logoutCustomer(): Promise<{ success: boolean; logoutUrl?: string; error?: string }> {
+export async function logoutCustomer(): Promise<LogoutCustomerResult> {
   try {
     const res = await fetch('/api/auth?action=logout', {
       method: 'POST',
@@ -1118,10 +1186,12 @@ export async function logoutCustomer(): Promise<{ success: boolean; logoutUrl?: 
 
     if (!res.ok) {
       let errMessage = `Logout failed: HTTP ${res.status}`;
+      let structuredFields: Omit<LogoutCustomerResult, 'success' | 'logoutUrl' | 'error'> = {};
       try {
         const errData = await res.json();
-        if (errData && typeof errData === 'object' && (errData.error || errData.message)) {
-          errMessage = errData.error || errData.message;
+        structuredFields = extractStructuredLogoutFields(errData);
+        if (errData && typeof errData === 'object' && (errData.message || errData.error)) {
+          errMessage = errData.message || errData.error;
         }
       } catch {
         // Response was not JSON
@@ -1129,6 +1199,7 @@ export async function logoutCustomer(): Promise<{ success: boolean; logoutUrl?: 
       return {
         success: false,
         error: errMessage,
+        ...structuredFields,
       };
     }
 
@@ -1142,10 +1213,15 @@ export async function logoutCustomer(): Promise<{ success: boolean; logoutUrl?: 
       };
     }
 
+    const structuredFields = extractStructuredLogoutFields(data);
+
     if (!data || typeof data !== 'object' || data.success !== true) {
       return {
         success: false,
-        error: (data && typeof data === 'object' && (data.error || data.message)) || 'Logout service did not confirm session termination.',
+        error:
+          (data && typeof data === 'object' && (data.message || data.error)) ||
+          'Logout service did not confirm session termination.',
+        ...structuredFields,
       };
     }
 
@@ -1153,6 +1229,7 @@ export async function logoutCustomer(): Promise<{ success: boolean; logoutUrl?: 
     return {
       success: true,
       logoutUrl,
+      ...structuredFields,
     };
   } catch (err: any) {
     return {
