@@ -731,9 +731,7 @@ export default function App() {
     }
   };
 
-  const cartTotalAmount = shopifyCart?.cost?.totalAmount?.amount
-    ? parseFloat(shopifyCart.cost.totalAmount.amount)
-    : 0;
+  const cartTotal = shopifyCart?.cost?.totalAmount ?? null;
 
   const cartTotalQuantity = shopifyCart?.totalQuantity || 0;
 
@@ -790,7 +788,7 @@ export default function App() {
         currency={currency}
         onSelectCurrency={setCurrency}
         cartCount={cartTotalQuantity}
-        cartTotalAmount={cartTotalAmount}
+        cartTotal={cartTotal}
         wishlistCount={wishlist.length}
         onOpenCart={() => {
           setIsCartOpen(true);
