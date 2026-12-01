@@ -898,6 +898,7 @@ export default function App() {
               onToggleWishlist={handleToggleWishlist}
               onQuickView={(p) => navigateTo(`/products/${p.handle}`)}
               onAddToCart={(prod, variant) => handleAddToCart(prod, variant, 1)}
+              isAddToCartPending={cartState.isAddPending}
               onBackToHome={() => navigateTo('/')}
             />
           )}
@@ -1159,6 +1160,7 @@ export default function App() {
                     onToggleWishlist={handleToggleWishlist}
                     onQuickView={(p) => navigateTo(`/products/${p.handle}`)}
                     onAddToCart={(prod, variant) => handleAddToCart(prod, variant, 1)}
+                    isAddToCartPending={cartState.isAddPending}
                   />
                 ))}
               </div>
