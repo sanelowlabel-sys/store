@@ -29,8 +29,9 @@ interface CustomerPortalModalProps {
   initialTab?: 'account' | 'wishlist';
 }
 
-export const CustomerPortalModal: React.FC<CustomerPortalModalProps> = ({
-  isOpen,
+type CustomerPortalModalContentProps = Omit<CustomerPortalModalProps, 'isOpen'>;
+
+const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
   onClose,
   savedProducts = [],
   currency = 'USD',
@@ -39,8 +40,6 @@ export const CustomerPortalModal: React.FC<CustomerPortalModalProps> = ({
   customerAccountUrl = SHOPIFY_CUSTOMER_ACCOUNT_URL,
   initialTab = 'account',
 }) => {
-  if (!isOpen) return null;
-
   const [activeTab, setActiveTab] = useState<'account' | 'wishlist'>(initialTab);
   const isConfigured = Boolean(customerAccountUrl && customerAccountUrl.trim().length > 0);
 
@@ -305,3 +304,13 @@ export const CustomerPortalModal: React.FC<CustomerPortalModalProps> = ({
     </div>
   );
 };
+
+export const CustomerPortalModal: React.FC<CustomerPortalModalProps> = ({
+  isOpen,
+  ...props
+}) => {
+  if (!isOpen) return null;
+
+  return <CustomerPortalModalContent {...props} />;
+};
+
