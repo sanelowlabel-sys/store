@@ -281,19 +281,48 @@ export interface CustomerAccountAddress {
   formatted?: string[];
 }
 
+export interface OrderMoney {
+  amount: string;
+  currencyCode: string;
+}
+
+export type OrderFinancialStatus =
+  | 'PAID'
+  | 'PENDING'
+  | 'AUTHORIZED'
+  | 'PARTIALLY_PAID'
+  | 'PARTIALLY_REFUNDED'
+  | 'REFUNDED'
+  | 'VOIDED'
+  | 'EXPIRED';
+
+export type OrderFulfillmentStatus =
+  | 'FULFILLED'
+  | 'UNFULFILLED'
+  | 'PARTIALLY_FULFILLED'
+  | 'IN_PROGRESS'
+  | 'ON_HOLD'
+  | 'RESTOCKED'
+  | 'SCHEDULED'
+  | 'OPEN'
+  | 'PENDING_FULFILLMENT';
+
+export type FulfillmentStatusValue =
+  | 'SUCCESS'
+  | 'OPEN'
+  | 'IN_PROGRESS'
+  | 'PENDING'
+  | 'CANCELLED'
+  | 'ERROR'
+  | 'FAILURE';
+
 export interface CustomerAccountLineItem {
   id: string;
-  title: string;
-  quantity: number;
+  title: string | null;
+  quantity: number | null;
   variantTitle?: string | null;
-  price?: {
-    amount: string;
-    currencyCode: string;
-  };
-  totalDiscount?: {
-    amount: string;
-    currencyCode: string;
-  };
+  price: OrderMoney | null;
+  totalDiscount?: OrderMoney | null;
   image?: {
     url: string;
     altText?: string | null;
@@ -308,7 +337,7 @@ export interface CustomerAccountTrackingInfo {
 
 export interface CustomerAccountFulfillment {
   id: string;
-  status: string; // SUCCESS, OPEN, IN_PROGRESS, PENDING, CANCELLED, ERROR
+  status: FulfillmentStatusValue | (string & {}) | null;
   latestShipmentStatus?: string | null; // LABEL_PRINTED, LABEL_PURCHASED, ATTEMPTED_DELIVERY, READY_FOR_PICKUP, CONFIRMED, IN_TRANSIT, OUT_FOR_DELIVERY, DELIVERED, FAILURE
   estimatedDeliveryAt?: string | null;
   trackingInformation?: CustomerAccountTrackingInfo[];
@@ -316,27 +345,15 @@ export interface CustomerAccountFulfillment {
 
 export interface CustomerAccountOrder {
   id: string;
-  name: string;
+  name: string | null;
   number?: number;
-  processedAt: string;
-  financialStatus: 'PAID' | 'PENDING' | 'AUTHORIZED' | 'PARTIALLY_PAID' | 'PARTIALLY_REFUNDED' | 'REFUNDED' | 'VOIDED' | string;
-  fulfillmentStatus: 'FULFILLED' | 'UNFULFILLED' | 'PARTIALLY_FULFILLED' | 'IN_PROGRESS' | 'ON_HOLD' | 'RESTOCKED' | string;
-  totalPrice: {
-    amount: string;
-    currencyCode: string;
-  };
-  subtotal?: {
-    amount: string;
-    currencyCode: string;
-  };
-  totalTax?: {
-    amount: string;
-    currencyCode: string;
-  };
-  totalShipping?: {
-    amount: string;
-    currencyCode: string;
-  };
+  processedAt: string | null;
+  financialStatus: OrderFinancialStatus | (string & {}) | null;
+  fulfillmentStatus: OrderFulfillmentStatus | (string & {}) | null;
+  totalPrice: OrderMoney | null;
+  subtotal?: OrderMoney | null;
+  totalTax?: OrderMoney | null;
+  totalShipping?: OrderMoney | null;
   lineItems: CustomerAccountLineItem[];
   fulfillments: CustomerAccountFulfillment[];
 }
