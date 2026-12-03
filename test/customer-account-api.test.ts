@@ -67,6 +67,8 @@ import {
   parseOrderMoney,
   parseOrderDate,
   formatPrice,
+  fetchCustomerDashboardData,
+  fetchCustomerOrdersList,
   fetchLiveCatalogue,
   fetchProductByHandle,
   setCustomShopifyFetchForTest,
@@ -8506,5 +8508,963 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
     assert.ok(validLeapDetailHtml.includes('Est. delivery:'));
     assert.ok(!validLeapDetailHtml.includes('Date unavailable'));
   });
+
+  // --------------------------------------------------------------------------
+  // TEST 21: Order-Data Truthfulness (Pass 2 — Completeness & Partial/Missing Payloads)
+  // --------------------------------------------------------------------------
+  await t.test('21. Missing/partial order payloads fail honestly and incomplete connections are explicitly disclosed', async () => {
+    const originalFetch = globalThis.fetch;
+    const prevCustomEnabled = process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+    const prevTestingEnabled = process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED;
+    const prevClientId = process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID;
+    const prevDiscoveryStore = (globalThis as any).__SHOPIFY_DISCOVERY_CACHE__;
+
+    const restoreEnv = (key: string, value: string | undefined) => {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    };
+
+    try {
+      // 21.1 Backend api/customer.ts preserves boolean hasMoreOrders and emits null when metadata is missing/invalid
+      const memStore = new InMemorySessionStore();
+      setSessionStoreForTest(memStore);
+      process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+      process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'false';
+      process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID = 'shp_mock_client_id_pass2';
+      setCachedDiscoveryForTest({
+        authorization_endpoint: 'https://shopify.com/auth',
+        token_endpoint: 'https://shopify.com/token',
+        end_session_endpoint: 'https://shopify.com/logout',
+        issuer: 'https://shopify.com',
+        jwks_uri: 'https://shopify.com/jwks',
+        graphql_endpoint: 'https://shopify.com/account/customer/api/2026-04/graphql',
+      } as any);
+
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      await memStore.set(
+        sessionId,
+        {
+          id: sessionId,
+          accessToken: 'pass2_access_token',
+          expiresAt: Date.now() + 3600000,
+          sessionExpiresAt: Date.now() + 86400000,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+        },
+        3600
+      );
+
+      let backendOrdersPayload: any = {
+        data: {
+          customer: {
+            id: 'gid://shopify/Customer/77',
+            orders: { pageInfo: { hasNextPage: true }, edges: [] },
+          },
+        },
+      };
+
+      globalThis.fetch = async (url: any) => {
+        const urlStr = String(url);
+        if (urlStr.includes('customer/api') || urlStr.includes('graphql')) {
+          return new Response(JSON.stringify(backendOrdersPayload), {
+            status: 200,
+            headers: { 'Content-Type': 'application/json' },
+          });
+        }
+        return new Response(
+          JSON.stringify(backendOrdersPayload),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+      };
+
+      // hasNextPage: true -> hasMoreOrders: true
+      {
+        const { req, res } = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=dashboard',
+          headers: { cookie: `${AUTH_COOKIE_NAME}=${sessionId}` },
+        });
+        await customerHandler(req, res);
+        assert.equal(res.statusCode, 200);
+        assert.equal(JSON.parse(res.data).hasMoreOrders, true);
+      }
+
+      // hasNextPage: false -> hasMoreOrders: false
+      backendOrdersPayload = {
+        data: {
+          customer: {
+            id: 'gid://shopify/Customer/77',
+            orders: { pageInfo: { hasNextPage: false }, edges: [] },
+          },
+        },
+      };
+      {
+        const { req, res } = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=dashboard',
+          headers: { cookie: `${AUTH_COOKIE_NAME}=${sessionId}` },
+        });
+        await customerHandler(req, res);
+        assert.equal(res.statusCode, 200);
+        assert.equal(JSON.parse(res.data).hasMoreOrders, false);
+      }
+
+      // Missing pageInfo or non-boolean hasNextPage -> hasMoreOrders: null (never false)
+      backendOrdersPayload = {
+        data: {
+          customer: {
+            id: 'gid://shopify/Customer/77',
+            orders: { pageInfo: { hasNextPage: 'yes' }, edges: [] },
+          },
+        },
+      };
+      {
+        const { req, res } = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=dashboard',
+          headers: { cookie: `${AUTH_COOKIE_NAME}=${sessionId}` },
+        });
+        await customerHandler(req, res);
+        assert.equal(res.statusCode, 200);
+        assert.equal(JSON.parse(res.data).hasMoreOrders, null);
+      }
+
+      // 21.2 Client fetchers: HTTP 200 malformed / missing customer / missing orders / all-invalid edges produce explicit error
+      const invalidFetcherPayloads: Array<{ label: string; body: string }> = [
+        { label: 'invalid json', body: '{not-json' },
+        { label: 'graphql errors', body: JSON.stringify({ errors: [{ message: 'Backend failure' }] }) },
+        { label: 'null customer', body: JSON.stringify({ data: { customer: null } }) },
+        { label: 'null orders', body: JSON.stringify({ data: { customer: { id: 'c1', orders: null } } }) },
+        { label: 'missing edges array', body: JSON.stringify({ data: { customer: { id: 'c1', orders: { pageInfo: { hasNextPage: false } } } } }) },
+        {
+          label: 'all top-level edges invalid',
+          body: JSON.stringify({
+            data: {
+              customer: {
+                id: 'c1',
+                orders: {
+                  pageInfo: { hasNextPage: false, hasPreviousPage: false },
+                  edges: [null, { node: null }, { node: { id: '   ', name: '#Bad' } }],
+                },
+              },
+            },
+          }),
+        },
+      ];
+
+      for (const scenario of invalidFetcherPayloads) {
+        globalThis.fetch = async () =>
+          new Response(scenario.body, { status: 200, headers: { 'Content-Type': 'application/json' } });
+
+        const dashRes = await fetchCustomerDashboardData();
+        assert.ok(dashRes.error, `Dashboard fetcher must return error for ${scenario.label}`);
+        assert.equal(dashRes.orders.length, 0);
+        assert.equal(dashRes.ordersCompleteness, 'unavailable');
+
+        const listRes = await fetchCustomerOrdersList();
+        assert.ok(listRes.error, `Orders fetcher must return error for ${scenario.label}`);
+        assert.equal(listRes.orders.length, 0);
+        assert.equal(listRes.ordersCompleteness, 'unavailable');
+      }
+
+      // 21.3 Genuine empty orders retains complete empty state
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                firstName: 'Sam',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: false,
+                    hasPreviousPage: false,
+                    startCursor: null,
+                    endCursor: null,
+                  },
+                  edges: [],
+                },
+              },
+            },
+            hasMoreOrders: false,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const emptyDash = await fetchCustomerDashboardData();
+      assert.equal(emptyDash.error, undefined);
+      assert.deepEqual(emptyDash.orders, []);
+      assert.equal(emptyDash.hasMoreOrders, false);
+      assert.equal(emptyDash.ordersCompleteness, 'complete');
+
+      const emptyList = await fetchCustomerOrdersList();
+      assert.equal(emptyList.error, undefined);
+      assert.deepEqual(emptyList.orders, []);
+      assert.equal(emptyList.ordersCompleteness, 'complete');
+
+      // 21.4 Partial top-level edges skip invalid entries cleanly and report ordersCompleteness: 'partial'
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: true,
+                    hasPreviousPage: false,
+                    startCursor: 'cur-1',
+                    endCursor: 'cur-2',
+                  },
+                  edges: [
+                    null,
+                    { node: { id: '  ' } },
+                    {
+                      node: {
+                        id: 'gid://shopify/Order/9001',
+                        name: '#9001',
+                        processedAt: '2026-08-10T10:00:00Z',
+                        financialStatus: 'PAID',
+                        fulfillmentStatus: 'FULFILLED',
+                        totalPrice: { amount: '150.00', currencyCode: 'ZAR' },
+                        lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                        fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+            hasMoreOrders: true,
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const partialDash = await fetchCustomerDashboardData();
+      assert.equal(partialDash.error, undefined);
+      assert.equal(partialDash.orders.length, 1);
+      assert.equal(partialDash.orders[0].id, 'gid://shopify/Order/9001');
+      assert.equal(partialDash.hasMoreOrders, true);
+      assert.equal(partialDash.ordersCompleteness, 'partial');
+
+      const partialList = await fetchCustomerOrdersList();
+      assert.equal(partialList.error, undefined);
+      assert.equal(partialList.orders.length, 1);
+      assert.equal(partialList.pageInfo.hasNextPage, true);
+      assert.equal(partialList.pageInfo.endCursor, 'cur-2');
+      assert.equal(partialList.ordersCompleteness, 'partial');
+
+      // 21.5 Unknown completeness when pageInfo / hasMoreOrders metadata is missing or invalid
+      globalThis.fetch = async () =>
+        new Response(
+          JSON.stringify({
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: { hasNextPage: 'bad', hasPreviousPage: false },
+                  edges: [
+                    {
+                      node: {
+                        id: 'gid://shopify/Order/9002',
+                        name: '#9002',
+                        processedAt: '2026-08-11T10:00:00Z',
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          }),
+          { status: 200, headers: { 'Content-Type': 'application/json' } }
+        );
+
+      const unknownDash = await fetchCustomerDashboardData();
+      assert.equal(unknownDash.error, undefined);
+      assert.equal(unknownDash.hasMoreOrders, null);
+      assert.equal(unknownDash.ordersCompleteness, 'unknown');
+
+      const unknownList = await fetchCustomerOrdersList();
+      assert.equal(unknownList.error, undefined);
+      assert.equal(unknownList.ordersCompleteness, 'unknown');
+      assert.equal(unknownList.pageInfo.hasNextPage, false);
+      assert.equal(unknownList.pageInfo.hasPreviousPage, false);
+
+      // 21.6 Nested lineItems & fulfillments completeness states via transformCustomerOrder
+      const orderWithNestedVariants = transformCustomerOrder({
+        id: 'gid://shopify/Order/9100',
+        name: '#9100',
+        processedAt: '2026-08-12T10:00:00Z',
+        financialStatus: 'PAID',
+        fulfillmentStatus: 'PARTIALLY_FULFILLED',
+        totalPrice: { amount: '500.00', currencyCode: 'ZAR' },
+        lineItems: {
+          pageInfo: { hasNextPage: true },
+          edges: [
+            {
+              node: {
+                id: 'li-1',
+                title: 'Loaded Tee',
+                quantity: 1,
+                price: { amount: '250.00', currencyCode: 'ZAR' },
+              },
+            },
+          ],
+        },
+        fulfillments: null,
+      });
+      assert.equal(orderWithNestedVariants.lineItemsCompleteness, 'has_more');
+      assert.equal(orderWithNestedVariants.fulfillmentsCompleteness, 'unavailable');
+
+      const orderWithPartialAndUnknownNested = transformCustomerOrder({
+        id: 'gid://shopify/Order/9101',
+        name: '#9101',
+        processedAt: '2026-08-12T10:00:00Z',
+        lineItems: {
+          pageInfo: { hasNextPage: false },
+          edges: [
+            null,
+            {
+              node: {
+                id: 'li-2',
+                title: 'Partial Cap',
+                quantity: 2,
+                price: { amount: '200.00', currencyCode: 'ZAR' },
+              },
+            },
+          ],
+        },
+        fulfillments: {
+          edges: [
+            {
+              node: {
+                id: 'ful-1',
+                status: 'SUCCESS',
+                latestShipmentStatus: 'IN_TRANSIT',
+                estimatedDeliveryAt: '2026-08-20T00:00:00Z',
+                trackingInformation: [],
+              },
+            },
+          ],
+        },
+      });
+      assert.equal(orderWithPartialAndUnknownNested.lineItemsCompleteness, 'partial');
+      assert.equal(orderWithPartialAndUnknownNested.fulfillmentsCompleteness, 'unknown');
+
+      const orderWithCompleteEmptyNested = transformCustomerOrder({
+        id: 'gid://shopify/Order/9102',
+        name: '#9102',
+        processedAt: '2026-08-12T10:00:00Z',
+        lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+        fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+      });
+      assert.equal(orderWithCompleteEmptyNested.lineItemsCompleteness, 'complete');
+      assert.equal(orderWithCompleteEmptyNested.fulfillmentsCompleteness, 'complete');
+
+      // 21.7 CustomerDashboardController initial load failure vs refresh failure preserving retained orders
+      let dashboardCalls = 0;
+      let ordersPageCalls = 0;
+      const sampleLoadedOrder = orderWithNestedVariants;
+      const deps: DashboardApiDependencies = {
+        fetchSession: async () => ({
+          enabled: true,
+          configured: true,
+          authenticated: true,
+          isTester: false,
+          accountUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+          hostedFallbackUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+        }),
+        fetchDashboardData: async () => {
+          dashboardCalls++;
+          if (dashboardCalls === 1) {
+            return {
+              profile: null,
+              orders: [],
+              hasMoreOrders: null,
+              ordersCompleteness: 'unavailable',
+              error: 'Initial dashboard load failed',
+            };
+          }
+          if (dashboardCalls === 2) {
+            return {
+              profile: {
+                id: 'gid://shopify/Customer/77',
+                firstName: 'Sam',
+                lastName: 'Lee',
+                displayName: 'Sam Lee',
+                emailAddress: { emailAddress: 'sam@example.com' },
+                phoneNumber: null,
+                defaultAddress: null,
+                addresses: [],
+              },
+              orders: [sampleLoadedOrder],
+              hasMoreOrders: true,
+              ordersCompleteness: 'has_more',
+            };
+          }
+          return {
+            profile: null,
+            orders: [],
+            hasMoreOrders: null,
+            ordersCompleteness: 'unavailable',
+            error: 'Dashboard refresh timed out',
+          };
+        },
+        fetchOrdersList: async () => {
+          ordersPageCalls++;
+          if (ordersPageCalls === 1) {
+            return {
+              orders: [sampleLoadedOrder],
+              pageInfo: {
+                hasNextPage: false,
+                hasPreviousPage: false,
+                startCursor: null,
+                endCursor: null,
+              },
+              ordersCompleteness: 'unknown',
+            };
+          }
+          throw new Error('Network outage on orders refresh');
+        },
+        fetchProfileData: async () => ({ profile: null }),
+      };
+
+      const controller = createCustomerDashboardController(deps, 'overview');
+      await controller.initialize('overview');
+      assert.equal(controller.getState().orders.length, 0);
+      assert.equal(controller.getState().ordersCompleteness, 'unavailable');
+      assert.equal(controller.getState().isOrdersDataStale, false);
+      assert.equal(controller.getState().dataError, 'Initial dashboard load failed');
+
+      await controller.loadDashboard();
+      assert.equal(controller.getState().orders.length, 1);
+      assert.equal(controller.getState().ordersCompleteness, 'has_more');
+      assert.equal(controller.getState().isOrdersDataStale, false);
+      assert.equal(controller.getState().dataError, null);
+
+      // Refresh failure retains previously loaded order & sets stale warning
+      await controller.loadDashboard();
+      assert.equal(controller.getState().orders.length, 1);
+      assert.equal(controller.getState().ordersCompleteness, 'has_more');
+      assert.equal(controller.getState().isOrdersDataStale, true);
+      assert.equal(controller.getState().dataError, 'Dashboard refresh timed out');
+
+      // Load orders page with unknown completeness metadata preserves 'unknown', then thrown error retains it as stale
+      await controller.loadOrdersPage();
+      assert.equal(controller.getState().orders.length, 1);
+      assert.equal(controller.getState().ordersCompleteness, 'unknown');
+      assert.equal(controller.getState().isOrdersDataStale, false);
+
+      await controller.loadOrdersPage();
+      assert.equal(controller.getState().orders.length, 1);
+      assert.equal(controller.getState().ordersCompleteness, 'unknown');
+      assert.equal(controller.getState().isOrdersDataStale, true);
+      assert.equal(controller.getState().dataError, 'Network outage on orders refresh');
+      controller.dispose();
+
+      // 21.8 Dashboard rendered HTML checks
+      const baseViewProps: CustomerDashboardAuthenticatedViewProps = {
+        activeTab: 'overview',
+        selectedOrderId: null,
+        activeOrder: null,
+        customerDisplayName: 'Sam Lee',
+        customerEmail: 'sam@example.com',
+        profile: {
+          id: 'gid://shopify/Customer/77',
+          firstName: 'Sam',
+          lastName: 'Lee',
+          displayName: 'Sam Lee',
+          emailAddress: { emailAddress: 'sam@example.com' },
+          phoneNumber: null,
+          defaultAddress: null,
+          addresses: [],
+        },
+        orders: [sampleLoadedOrder],
+        ordersCompleteness: 'has_more',
+        isOrdersDataStale: false,
+        isDataLoading: false,
+        isPaginating: false,
+        hasAttemptedOrdersLoad: true,
+        dataError: null,
+        isLoggingOut: false,
+        hasNextPage: false,
+        hasPrevPage: false,
+        startCursor: null,
+        endCursor: null,
+        orderSearch: '',
+        orderStatusFilter: 'all',
+        hostedUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+        currency: 'ZAR',
+        savedItems: [],
+        isSavedItemsDisabled: false,
+        onSelectTab: () => {},
+        onSelectOrder: () => {},
+        onClearSelectedOrder: () => {},
+        onOrderSearchChange: () => {},
+        onOrderStatusFilterChange: () => {},
+        onResetOrderFilters: () => {},
+        onRefreshDashboard: () => {},
+        onLoadOrdersPage: () => {},
+        onNavigateHome: () => {},
+        onLogout: () => {},
+        onToggleSavedItem: () => {},
+        onAddToCartFromSaved: () => {},
+        onViewSavedProduct: () => {},
+      };
+
+      // Overview with has_more: shows notice + View all orders + 1+ badge + NO Previous/Next buttons
+      const overviewHasMoreHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, baseViewProps)
+      );
+      assert.ok(overviewHasMoreHtml.includes('1+'));
+      assert.ok(overviewHasMoreHtml.includes('Loaded in overview (more orders exist)'));
+      assert.ok(overviewHasMoreHtml.includes('More orders exist beyond the 1 loaded in this overview.'));
+      assert.ok(overviewHasMoreHtml.includes('View all orders'));
+      assert.ok(!overviewHasMoreHtml.includes('>Previous<'));
+      assert.ok(!overviewHasMoreHtml.includes('>Next<'));
+
+      // Overview empty with unknown completeness -> unconfirmed (not "No orders yet")
+      const overviewUnknownEmptyHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          orders: [],
+          ordersCompleteness: 'unknown',
+        })
+      );
+      assert.ok(overviewUnknownEmptyHtml.includes('Order completeness could not be confirmed'));
+      assert.ok(!overviewUnknownEmptyHtml.includes('No orders yet'));
+
+      // Retained stale refresh failure -> alert banner + stale summary copy
+      const staleErrorHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          ordersCompleteness: 'has_more',
+          isOrdersDataStale: true,
+          dataError: 'Dashboard refresh timed out',
+        })
+      );
+      assert.ok(staleErrorHtml.includes('Could not refresh orders — showing previously loaded data'));
+      assert.ok(staleErrorHtml.includes('Previously loaded (refresh failed — may be outdated)'));
+
+      // Orders tab with genuine complete empty -> "No orders yet"
+      const ordersGenuineEmptyHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'orders',
+          orders: [],
+          ordersCompleteness: 'complete',
+        })
+      );
+      assert.ok(ordersGenuineEmptyHtml.includes('No orders yet'));
+
+      // Orders tab with missing cursor despite hasNextPage: true -> disclosure + disabled Next
+      const ordersMissingCursorHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'orders',
+          ordersCompleteness: 'has_more',
+          hasNextPage: true,
+          endCursor: null,
+        })
+      );
+      assert.ok(ordersMissingCursorHtml.includes('Showing 1 of 1 loaded order on this page.'));
+      assert.ok(ordersMissingCursorHtml.includes('pagination cursor metadata is missing'));
+      assert.ok(ordersMissingCursorHtml.includes('disabled'));
+
+      // Orders tab with partial completeness -> omits nav badge, discloses partial items
+      const ordersPartialHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'orders',
+          orders: [orderWithPartialAndUnknownNested],
+          ordersCompleteness: 'partial',
+        })
+      );
+      assert.ok(ordersPartialHtml.includes('Partial order list'));
+      assert.ok(ordersPartialHtml.includes('(partial items)'));
+      assert.ok(!ordersPartialHtml.includes('>1<'));
+      assert.ok(!ordersPartialHtml.includes('>1+<'));
+
+      // Order detail: unavailable fulfillments MUST NOT say "No tracking information is available for this order yet."
+      const detailUnavailableAndHasMoreHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'order-detail',
+          selectedOrderId: orderWithNestedVariants.id,
+          activeOrder: orderWithNestedVariants,
+        })
+      );
+      assert.ok(detailUnavailableAndHasMoreHtml.includes('Shipment &amp; Tracking (Unavailable)'));
+      assert.ok(detailUnavailableAndHasMoreHtml.includes('Fulfillment and tracking data is unavailable for this order.'));
+      assert.ok(!detailUnavailableAndHasMoreHtml.includes('No tracking information is available for this order yet.'));
+      assert.ok(detailUnavailableAndHasMoreHtml.includes('Loaded items (1 loaded — more items exist)'));
+      assert.ok(detailUnavailableAndHasMoreHtml.includes('Additional line items exist on this order.'));
+
+      // Order detail: partial & unknown nested connections
+      const detailPartialUnknownHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'order-detail',
+          selectedOrderId: orderWithPartialAndUnknownNested.id,
+          activeOrder: orderWithPartialAndUnknownNested,
+        })
+      );
+      assert.ok(detailPartialUnknownHtml.includes('Shipment &amp; Tracking (1 loaded — completeness unknown)'));
+      assert.ok(detailPartialUnknownHtml.includes('Loaded items (1 loaded — partial)'));
+      assert.ok(detailPartialUnknownHtml.includes('Some line item records could not be loaded cleanly.'));
+
+      // Order detail: explicitly empty complete nested connections retain neutral empty messaging
+      const detailCompleteEmptyHtml = renderToStaticMarkup(
+        React.createElement(CustomerDashboardAuthenticatedView, {
+          ...baseViewProps,
+          activeTab: 'order-detail',
+          selectedOrderId: orderWithCompleteEmptyNested.id,
+          activeOrder: orderWithCompleteEmptyNested,
+        })
+      );
+      assert.ok(detailCompleteEmptyHtml.includes('No tracking information is available for this order yet.'));
+      assert.ok(detailCompleteEmptyHtml.includes('No line items listed for this order.'));
+
+      // 21.9 Real fetcher -> controller -> rendering regressions for pagination & last-page scope
+      const isPaginationButtonEnabled = (html: string, label: 'Previous' | 'Next'): boolean => {
+        const match = html.match(
+          new RegExp(
+            `<button([^>]*)>(?:(?!<button)[\\s\\S])*?<span>${label}<\\/span>(?:(?!<button)[\\s\\S])*?<\\/button>`
+          )
+        );
+        assert.ok(match, `Expected ${label} pagination button to be rendered`);
+        const attrsWithoutClass = match[1].replace(/\sclass="[^"]*"/g, '');
+        return !/\bdisabled\b/.test(attrsWithoutClass);
+      };
+
+      const runControllerOrdersScenario = async (
+        mockPagePayload: Record<string, any>,
+        tab: 'orders' | 'overview' = 'orders'
+      ) => {
+        globalThis.fetch = async (url: any) => {
+          const urlStr = String(url);
+          if (urlStr.includes('action=orders')) {
+            return new Response(JSON.stringify(mockPagePayload), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }
+          return new Response(JSON.stringify({}), { status: 500 });
+        };
+
+        const realPaginationDeps: DashboardApiDependencies = {
+          fetchSession: async () => ({
+            enabled: true,
+            configured: true,
+            authenticated: true,
+            isTester: false,
+            accountUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+            hostedFallbackUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+          }),
+          fetchDashboardData: async () => ({
+            profile: baseViewProps.profile,
+            orders: [],
+            hasMoreOrders: false,
+            ordersCompleteness: 'complete',
+          }),
+          fetchOrdersList: (cursor, direction) => fetchCustomerOrdersList(cursor, direction),
+          fetchProfileData: async () => ({ profile: baseViewProps.profile }),
+        };
+
+        const pageController = createCustomerDashboardController(realPaginationDeps, tab);
+        await pageController.loadOrdersPage('cur-init', 'next');
+        const state = pageController.getState();
+        pageController.dispose();
+
+        const html = renderToStaticMarkup(
+          React.createElement(CustomerDashboardAuthenticatedView, {
+            ...baseViewProps,
+            activeTab: tab,
+            orders: state.orders,
+            ordersCompleteness: state.ordersCompleteness,
+            isOrdersDataStale: state.isOrdersDataStale,
+            isDataLoading: state.isDataLoading,
+            isPaginating: state.isPaginating,
+            hasAttemptedOrdersLoad: state.hasAttemptedOrdersLoad,
+            dataError: state.dataError,
+            hasNextPage: state.hasNextPage,
+            hasPrevPage: state.hasPrevPage,
+            startCursor: state.startCursor,
+            endCursor: state.endCursor,
+          })
+        );
+
+        return { state, html };
+      };
+
+      // (a) Empty later page with Previous available
+      {
+        const { state, html: ordersHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: false,
+                    hasPreviousPage: true,
+                    startCursor: 'cur-prev-empty',
+                    endCursor: null,
+                  },
+                  edges: [],
+                },
+              },
+            },
+          },
+          'orders'
+        );
+        assert.equal(state.orders.length, 0);
+        assert.equal(state.hasPrevPage, true);
+        assert.equal(state.hasNextPage, false);
+        assert.equal(state.startCursor, 'cur-prev-empty');
+        assert.ok(ordersHtml.includes('No orders returned on this page'));
+        assert.ok(!ordersHtml.includes('No orders yet'));
+        assert.ok(!ordersHtml.includes('pagination cursor metadata is missing'));
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Previous'), true);
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Next'), false);
+
+        const { html: overviewHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: false,
+                    hasPreviousPage: true,
+                    startCursor: 'cur-prev-empty',
+                    endCursor: null,
+                  },
+                  edges: [],
+                },
+              },
+            },
+          },
+          'overview'
+        );
+        assert.ok(overviewHtml.includes('No orders returned on this page'));
+        assert.ok(!overviewHtml.includes('No orders yet'));
+      }
+
+      // (b) Empty page with Next available
+      {
+        const { state, html: ordersHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: true,
+                    hasPreviousPage: false,
+                    startCursor: null,
+                    endCursor: 'cur-next-empty',
+                  },
+                  edges: [],
+                },
+              },
+            },
+          },
+          'orders'
+        );
+        assert.equal(state.orders.length, 0);
+        assert.equal(state.hasNextPage, true);
+        assert.equal(state.hasPrevPage, false);
+        assert.equal(state.endCursor, 'cur-next-empty');
+        assert.ok(ordersHtml.includes('No orders returned on this page'));
+        assert.ok(!ordersHtml.includes('No orders yet'));
+        assert.ok(!ordersHtml.includes('pagination cursor metadata is missing'));
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Previous'), false);
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Next'), true);
+      }
+
+      // (c) Nonempty last page with Previous available: distinguishes complete page from whole-account total
+      {
+        const lastPagePayload = {
+          data: {
+            customer: {
+              id: 'gid://shopify/Customer/77',
+              orders: {
+                pageInfo: {
+                  hasNextPage: false,
+                  hasPreviousPage: true,
+                  startCursor: 'cur-prev-last',
+                  endCursor: null,
+                },
+                edges: [
+                  {
+                    node: {
+                      id: 'gid://shopify/Order/9990',
+                      name: '#9990',
+                      processedAt: '2026-08-01T10:00:00Z',
+                      financialStatus: 'PAID',
+                      fulfillmentStatus: 'FULFILLED',
+                      totalPrice: { amount: '120.00', currencyCode: 'ZAR' },
+                      lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                      fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                    },
+                  },
+                ],
+              },
+            },
+          },
+        };
+        const { state, html: ordersHtml } = await runControllerOrdersScenario(lastPagePayload, 'orders');
+        assert.equal(state.orders.length, 1);
+        assert.equal(state.ordersCompleteness, 'complete');
+        assert.equal(state.hasPrevPage, true);
+        assert.equal(state.hasNextPage, false);
+        assert.ok(ordersHtml.includes('Showing 1 of 1 loaded order on this page.'));
+        assert.ok(ordersHtml.includes('Final page — earlier orders exist on previous pages'));
+        assert.ok(!ordersHtml.includes('>1<'), 'Last page must not show loaded count as whole-account nav badge');
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Previous'), true);
+        assert.equal(isPaginationButtonEnabled(ordersHtml, 'Next'), false);
+
+        const { html: overviewHtml } = await runControllerOrdersScenario(lastPagePayload, 'overview');
+        assert.ok(overviewHtml.includes('Loaded on current page (earlier orders exist)'));
+        const ordersNavButtonMatch = overviewHtml.match(
+          /<button[^>]*>(?:(?!<button)[\s\S])*?<span>Orders<\/span>(?:(?!<\/button>)[\s\S])*?<\/button>/
+        );
+        assert.ok(ordersNavButtonMatch, 'Expected Orders nav button on overview');
+        assert.ok(
+          !/>1\+?<\//.test(ordersNavButtonMatch[0]),
+          'Overview on last page must not show loaded count as whole-account nav badge'
+        );
+      }
+
+      // (d) Missing startCursor vs missing endCursor (empty and nonempty)
+      {
+        const { html: missingStartEmptyHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: false,
+                    hasPreviousPage: true,
+                    startCursor: null,
+                    endCursor: null,
+                  },
+                  edges: [],
+                },
+              },
+            },
+          },
+          'orders'
+        );
+        assert.ok(missingStartEmptyHtml.includes('No orders returned on this page'));
+        assert.ok(missingStartEmptyHtml.includes('Earlier orders exist before this page, but pagination cursor metadata is missing'));
+        assert.equal(isPaginationButtonEnabled(missingStartEmptyHtml, 'Previous'), false);
+        assert.equal(isPaginationButtonEnabled(missingStartEmptyHtml, 'Next'), false);
+
+        const { html: missingEndEmptyHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: true,
+                    hasPreviousPage: false,
+                    startCursor: null,
+                    endCursor: '   ',
+                  },
+                  edges: [],
+                },
+              },
+            },
+          },
+          'orders'
+        );
+        assert.ok(missingEndEmptyHtml.includes('No orders returned on this page'));
+        assert.ok(missingEndEmptyHtml.includes('More orders exist beyond this page, but pagination cursor metadata is missing'));
+        assert.equal(isPaginationButtonEnabled(missingEndEmptyHtml, 'Previous'), false);
+        assert.equal(isPaginationButtonEnabled(missingEndEmptyHtml, 'Next'), false);
+
+        const { html: missingBothCursorsHtml } = await runControllerOrdersScenario(
+          {
+            data: {
+              customer: {
+                id: 'gid://shopify/Customer/77',
+                orders: {
+                  pageInfo: {
+                    hasNextPage: true,
+                    hasPreviousPage: true,
+                    startCursor: null,
+                    endCursor: null,
+                  },
+                  edges: [
+                    {
+                      node: {
+                        id: 'gid://shopify/Order/9991',
+                        name: '#9991',
+                        processedAt: '2026-08-02T10:00:00Z',
+                        lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                        fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                      },
+                    },
+                  ],
+                },
+              },
+            },
+          },
+          'orders'
+        );
+        assert.ok(missingBothCursorsHtml.includes('Earlier and additional orders exist, but pagination cursor metadata is missing'));
+        assert.equal(isPaginationButtonEnabled(missingBothCursorsHtml, 'Previous'), false);
+        assert.equal(isPaginationButtonEnabled(missingBothCursorsHtml, 'Next'), false);
+      }
+
+      // (e) Genuine empty first page with both pagination flags false
+      {
+        const genuineEmptyPayload = {
+          data: {
+            customer: {
+              id: 'gid://shopify/Customer/77',
+              orders: {
+                pageInfo: {
+                  hasNextPage: false,
+                  hasPreviousPage: false,
+                  startCursor: null,
+                  endCursor: null,
+                },
+                edges: [],
+              },
+            },
+          },
+        };
+        const { state, html: ordersHtml } = await runControllerOrdersScenario(genuineEmptyPayload, 'orders');
+        assert.equal(state.orders.length, 0);
+        assert.equal(state.ordersCompleteness, 'complete');
+        assert.equal(state.hasPrevPage, false);
+        assert.equal(state.hasNextPage, false);
+        assert.ok(ordersHtml.includes('No orders yet'));
+        assert.ok(!ordersHtml.includes('No orders returned on this page'));
+        assert.ok(!ordersHtml.includes('>Previous<'));
+        assert.ok(!ordersHtml.includes('>Next<'));
+
+        const { html: overviewHtml } = await runControllerOrdersScenario(genuineEmptyPayload, 'overview');
+        assert.ok(overviewHtml.includes('No orders yet'));
+        assert.ok(!overviewHtml.includes('No orders returned on this page'));
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      setSessionStoreForTest(null as any);
+      setCachedDiscoveryForTest(prevDiscoveryStore);
+      restoreEnv('ENABLE_CUSTOM_CUSTOMER_ACCOUNTS', prevCustomEnabled);
+      restoreEnv('CUSTOMER_ACCOUNT_TESTING_ENABLED', prevTestingEnabled);
+      restoreEnv('SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID', prevClientId);
+    }
+  });
 });
+
 
