@@ -125,6 +125,8 @@ import {
   filterLoadedOrders,
   getOrderTrackingLinks,
   resolveLoadedOrderMatch,
+  resolveShipmentStatusPresentation,
+  validateSafeTrackingUrl,
   buildOrderDetailPath,
   type ControllerRefObject,
   type CustomerDashboardAuthenticatedViewProps,
@@ -10201,6 +10203,382 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
       restoreEnv('CUSTOMER_ACCOUNT_TESTING_ENABLED', prevTestingEnabled);
       restoreEnv('SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID', prevClientId);
     }
+  });
+
+  await t.test('24. Tracking-link safety & shipment-status presentation', async () => {
+    // 1. Shared URL validator allowlist & rejection rules
+    assert.equal(
+      validateSafeTrackingUrl('https://www.dhl.com/track?id=DHL987654321'),
+      'https://www.dhl.com/track?id=DHL987654321'
+    );
+    assert.equal(
+      validateSafeTrackingUrl('  http://track.example.com/pkg/123  '),
+      'http://track.example.com/pkg/123'
+    );
+    assert.equal(
+      validateSafeTrackingUrl('https://192.0.2.10/track'),
+      'https://192.0.2.10/track'
+    );
+    assert.equal(
+      validateSafeTrackingUrl('https://[::1]:8443/track'),
+      'https://[::1]:8443/track'
+    );
+
+    const rejectedUrls: unknown[] = [
+      null,
+      undefined,
+      '',
+      '   ',
+      123,
+      '/track/123',
+      'track/123',
+      '//evil.example/track',
+      'javascript:alert(1)',
+      'JaVaScRiPt:alert(1)',
+      'data:text/html,<script>alert(1)</script>',
+      'file:///etc/passwd',
+      'vbscript:msgbox(1)',
+      'mailto:support@example.com',
+      'https://user:pass@track.example.com/123',
+      'https://@track.example.com/123',
+      'https://track.example.com/\nredirect',
+      'https://track.example.com/\rfoo',
+      'jav\tascript:alert(1)',
+      'https://track.example.com/\u0000',
+      'https://track.example.com/\u007f',
+      'https:///missing-host',
+      'https://[bad',
+      'https://not-a-valid-host',
+      'https://bad..host.com/123',
+      'not a url',
+    ];
+
+    for (const badUrl of rejectedUrls) {
+      assert.equal(
+        validateSafeTrackingUrl(badUrl),
+        null,
+        `Unsafe or malformed URL must be rejected: ${String(badUrl)}`
+      );
+    }
+
+    // 2. transformCustomerOrder sanitizes tracking URLs during normalization
+    const normalizedMixedOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/9401',
+      name: '#9401',
+      number: 9401,
+      processedAt: '2026-09-10T10:00:00Z',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'FULFILLED',
+      totalPrice: { amount: '120.00', currencyCode: 'USD' },
+      lineItems: { edges: [] },
+      fulfillments: {
+        edges: [
+          {
+            node: {
+              id: 'ful-norm-1',
+              status: 'SUCCESS',
+              latestShipmentStatus: 'IN_TRANSIT',
+              trackingInformation: [
+                {
+                  company: 'Bad Carrier',
+                  number: 'BAD-1',
+                  url: 'javascript:alert(document.cookie)',
+                },
+                {
+                  company: 'DHL Express',
+                  number: 'DHL-1',
+                  url: 'https://track.dhl.example/DHL-1',
+                },
+              ],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(normalizedMixedOrder.fulfillments[0].trackingInformation?.[0]?.url, null);
+    assert.equal(
+      normalizedMixedOrder.fulfillments[0].trackingInformation?.[1]?.url,
+      'https://track.dhl.example/DHL-1'
+    );
+
+    // 3. getOrderTrackingLinks validates BEFORE deduplication & deduplicates canonical valid URLs
+    const rawOrderWithMixedLinks: any = {
+      id: 'gid://shopify/Order/9402',
+      name: '#9402',
+      number: 9402,
+      processedAt: '2026-09-11T10:00:00Z',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'FULFILLED',
+      totalPrice: { amount: '200.00', currencyCode: 'USD' },
+      lineItems: [],
+      lineItemsCompleteness: 'complete',
+      fulfillmentsCompleteness: 'complete',
+      fulfillments: [
+        {
+          id: 'ful-raw-1',
+          status: 'SUCCESS',
+          latestShipmentStatus: 'IN_TRANSIT',
+          trackingInformation: [
+            { company: 'Evil Co', number: 'EVIL-1', url: 'javascript:alert(1)' },
+            { company: 'Rel Co', number: 'REL-1', url: '/relative/track' },
+            { company: 'Proto Co', number: 'PROTO-1', url: '//evil.example/track' },
+            { company: 'Cred Co', number: 'CRED-1', url: 'https://user:secret@track.example.com/1' },
+            { company: 'Ctrl Co', number: 'CTRL-1', url: 'https://track.example.com/\n123' },
+            { company: 'Data Co', number: 'DATA-1', url: 'data:text/html,xss' },
+            { company: 'File Co', number: 'FILE-1', url: 'file:///etc/passwd' },
+            { company: 'VBS Co', number: 'VBS-1', url: 'vbscript:msgbox(1)' },
+            { company: 'FedEx', number: 'FDX-777', url: 'https://track.fedex.example' },
+            { company: 'FedEx Dup', number: 'FDX-777', url: 'https://track.fedex.example/' },
+            { company: 'Absent Co', number: 'ABS-1', url: null },
+          ],
+        },
+        {
+          id: 'ful-raw-2',
+          status: 'SUCCESS',
+          latestShipmentStatus: null,
+          trackingInformation: [
+            { company: 'FedEx Cross-Fulfillment Dup', number: 'FDX-777', url: 'https://track.fedex.example' },
+            { company: 'Local Courier', number: 'LOC-2', url: 'http://courier.example.org/p/LOC-2' },
+          ],
+        },
+      ],
+    };
+
+    const validatedLinks = getOrderTrackingLinks(rawOrderWithMixedLinks);
+    assert.deepEqual(validatedLinks, [
+      { company: 'FedEx', number: 'FDX-777', url: 'https://track.fedex.example/' },
+      { company: 'Local Courier', number: 'LOC-2', url: 'http://courier.example.org/p/LOC-2' },
+    ]);
+
+    // 4. Rendered Overview, Orders list, and Order Detail reject unsafe URLs, preserve safe attributes, and preserve plain-text tracking info
+    const viewPropsBase: CustomerDashboardAuthenticatedViewProps = {
+      activeTab: 'overview',
+      selectedOrderId: null,
+      activeOrder: null,
+      isOrderSelectionAmbiguous: false,
+      customerDisplayName: 'Test User',
+      customerEmail: 'test@example.com',
+      profile: {
+        id: 'gid://shopify/Customer/77',
+        firstName: 'Test',
+        lastName: 'User',
+        displayName: 'Test User',
+        emailAddress: { emailAddress: 'test@example.com' },
+        addresses: [],
+      },
+      orders: [rawOrderWithMixedLinks],
+      ordersCompleteness: 'complete',
+      isOrdersDataStale: false,
+      isDataLoading: false,
+      isPaginating: false,
+      hasAttemptedOrdersLoad: true,
+      dataError: null,
+      isLoggingOut: false,
+      hasNextPage: false,
+      hasPrevPage: false,
+      startCursor: null,
+      endCursor: null,
+      orderSearch: '',
+      orderStatusFilter: 'all',
+      hostedUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+      currency: 'USD',
+      savedItems: [],
+      isSavedItemsDisabled: false,
+      onSelectTab: () => {},
+      onSelectOrder: () => {},
+      onClearSelectedOrder: () => {},
+      onOrderSearchChange: () => {},
+      onOrderStatusFilterChange: () => {},
+      onResetOrderFilters: () => {},
+      onRefreshDashboard: () => {},
+      onLoadOrdersPage: () => {},
+      onNavigateHome: () => {},
+      onLogout: () => {},
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...viewPropsBase,
+        activeTab: 'overview',
+      })
+    );
+    assert.ok(overviewHtml.includes('href="https://track.fedex.example/"'));
+    assert.ok(overviewHtml.includes('target="_blank"'));
+    assert.ok(overviewHtml.includes('rel="noopener noreferrer"'));
+    assert.ok(!overviewHtml.includes('javascript:alert'));
+    assert.ok(!overviewHtml.includes('vbscript:'));
+
+    const ordersListHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...viewPropsBase,
+        activeTab: 'orders',
+      })
+    );
+    assert.ok(ordersListHtml.includes('href="https://track.fedex.example/"'));
+    assert.ok(ordersListHtml.includes('href="http://courier.example.org/p/LOC-2"'));
+    assert.ok(!ordersListHtml.includes('javascript:alert'));
+    assert.ok(!ordersListHtml.includes('//evil.example'));
+    assert.ok(!ordersListHtml.includes('user:secret'));
+
+    const orderDetailHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...viewPropsBase,
+        activeTab: 'order-detail',
+        selectedOrderId: rawOrderWithMixedLinks.id,
+        activeOrder: rawOrderWithMixedLinks,
+      })
+    );
+    assert.ok(orderDetailHtml.includes('href="https://track.fedex.example/"'));
+    assert.ok(orderDetailHtml.includes('href="http://courier.example.org/p/LOC-2"'));
+    assert.ok(orderDetailHtml.includes('target="_blank"'));
+    assert.ok(orderDetailHtml.includes('rel="noopener noreferrer"'));
+    // Rejected URLs must never appear in href or fallback copy
+    assert.ok(!orderDetailHtml.includes('javascript:alert'));
+    assert.ok(!orderDetailHtml.includes('/relative/track'));
+    assert.ok(!orderDetailHtml.includes('//evil.example'));
+    assert.ok(!orderDetailHtml.includes('user:secret'));
+    assert.ok(!orderDetailHtml.includes('data:text/html'));
+    assert.ok(!orderDetailHtml.includes('file:///etc/passwd'));
+    assert.ok(!orderDetailHtml.includes('vbscript:msgbox'));
+    // Carrier names and tracking numbers remain visible as plain text with neutral fallback
+    assert.ok(orderDetailHtml.includes('Evil Co'));
+    assert.ok(orderDetailHtml.includes('Tracking #: EVIL-1'));
+    assert.ok(orderDetailHtml.includes('Absent Co'));
+    assert.ok(orderDetailHtml.includes('Tracking #: ABS-1'));
+    assert.ok(orderDetailHtml.includes('Tracking link unavailable'));
+
+    // 5. Explicit shipment-status presentation mapping
+    assert.deepEqual(resolveShipmentStatusPresentation('DELIVERED'), {
+      category: 'delivered',
+      label: 'Delivered',
+      className: 'text-emerald-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('IN_TRANSIT'), {
+      category: 'transit',
+      label: 'In transit',
+      className: 'text-sky-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('OUT_FOR_DELIVERY'), {
+      category: 'transit',
+      label: 'Out for delivery',
+      className: 'text-sky-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('LABEL_PRINTED'), {
+      category: 'preparation',
+      label: 'Label printed',
+      className: 'text-slate-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('LABEL_PURCHASED'), {
+      category: 'preparation',
+      label: 'Label purchased',
+      className: 'text-slate-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('READY_FOR_PICKUP'), {
+      category: 'preparation',
+      label: 'Ready for pickup',
+      className: 'text-sky-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('CONFIRMED'), {
+      category: 'preparation',
+      label: 'Shipment confirmed',
+      className: 'text-slate-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('ATTEMPTED_DELIVERY'), {
+      category: 'attempted_delivery',
+      label: 'Attempted delivery',
+      className: 'text-amber-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('FAILURE'), {
+      category: 'failure',
+      label: 'Delivery failed',
+      className: 'text-red-700',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('CUSTOM_HOLD_EVENT'), {
+      category: 'unknown',
+      label: 'Unknown shipment status',
+      className: 'text-[#64748b]',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation(null), {
+      category: 'missing',
+      label: 'Shipment status unavailable',
+      className: 'text-[#64748b]',
+    });
+    assert.deepEqual(resolveShipmentStatusPresentation('   '), {
+      category: 'missing',
+      label: 'Shipment status unavailable',
+      className: 'text-[#64748b]',
+    });
+
+    // 6. Rendered Order Detail status badges distinguish DELIVERED from transit, preparation, attempted delivery, failure, unknown, missing, and fulfillment.status === SUCCESS
+    const orderWithAllShipmentStates: any = {
+      id: 'gid://shopify/Order/9403',
+      name: '#9403',
+      number: 9403,
+      processedAt: '2026-09-12T10:00:00Z',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'FULFILLED',
+      totalPrice: { amount: '150.00', currencyCode: 'USD' },
+      lineItems: [],
+      lineItemsCompleteness: 'complete',
+      fulfillmentsCompleteness: 'complete',
+      fulfillments: [
+        { id: 'f-deliv', status: 'SUCCESS', latestShipmentStatus: 'DELIVERED', trackingInformation: [] },
+        { id: 'f-transit', status: 'SUCCESS', latestShipmentStatus: 'IN_TRANSIT', trackingInformation: [] },
+        { id: 'f-prep', status: 'SUCCESS', latestShipmentStatus: 'LABEL_PRINTED', trackingInformation: [] },
+        { id: 'f-attempt', status: 'SUCCESS', latestShipmentStatus: 'ATTEMPTED_DELIVERY', trackingInformation: [] },
+        { id: 'f-fail', status: 'SUCCESS', latestShipmentStatus: 'FAILURE', trackingInformation: [] },
+        { id: 'f-unknown', status: 'SUCCESS', latestShipmentStatus: 'SOMETHING_NEW', trackingInformation: [] },
+        { id: 'f-missing', status: 'SUCCESS', latestShipmentStatus: null, trackingInformation: [] },
+      ],
+    };
+
+    const statusesDetailHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...viewPropsBase,
+        activeTab: 'order-detail',
+        selectedOrderId: orderWithAllShipmentStates.id,
+        activeOrder: orderWithAllShipmentStates,
+      })
+    );
+
+    assert.ok(statusesDetailHtml.includes('text-emerald-700">Delivered<'));
+    assert.ok(statusesDetailHtml.includes('text-sky-700">In transit<'));
+    assert.ok(statusesDetailHtml.includes('text-slate-700">Label printed<'));
+    assert.ok(statusesDetailHtml.includes('text-amber-700">Attempted delivery<'));
+    assert.ok(statusesDetailHtml.includes('text-red-700">Delivery failed<'));
+    assert.ok(statusesDetailHtml.includes('text-[#64748b]">Unknown shipment status<'));
+    assert.ok(statusesDetailHtml.includes('text-[#64748b]">Shipment status unavailable<'));
+
+    assert.equal(
+      (statusesDetailHtml.match(/text-emerald-700">Delivered</g) || []).length,
+      1
+    );
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">In transit<'));
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">Label printed<'));
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">Attempted delivery<'));
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">Delivery failed<'));
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">Unknown shipment status<'));
+    assert.ok(!statusesDetailHtml.includes('text-emerald-700">Shipment status unavailable<'));
+
+    // Ensure fulfillment.status === 'SUCCESS' with missing latestShipmentStatus NEVER renders Delivered
+    const successMissingOnlyOrder: any = {
+      ...orderWithAllShipmentStates,
+      id: 'gid://shopify/Order/9404',
+      fulfillments: [
+        { id: 'f-only-missing', status: 'SUCCESS', latestShipmentStatus: null, trackingInformation: [] },
+      ],
+    };
+    const successMissingOnlyHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...viewPropsBase,
+        activeTab: 'order-detail',
+        selectedOrderId: successMissingOnlyOrder.id,
+        activeOrder: successMissingOnlyOrder,
+      })
+    );
+    assert.ok(successMissingOnlyHtml.includes('>SUCCESS<'));
+    assert.ok(successMissingOnlyHtml.includes('Shipment status unavailable'));
+    assert.ok(!successMissingOnlyHtml.includes('>Delivered<'));
   });
 });
 
