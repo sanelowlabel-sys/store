@@ -1103,6 +1103,65 @@ function normalizeOrderDateString(value: unknown): string | null {
   return parsed ? (value as string).trim() : null;
 }
 
+/**
+ * Validate external courier tracking URLs using strict allowlist rules:
+ * - Reject non-strings and ASCII control characters before trimming or parsing.
+ * - Accept only explicit absolute http:// or https:// URLs with a valid hostname.
+ * - Reject relative URLs, protocol-relative URLs, embedded credentials, and unsafe schemes.
+ * Note: Syntactic validation does not verify carrier identity, destination safety, or live tracking availability.
+ */
+export function validateSafeTrackingUrl(rawUrl: unknown): string | null {
+  if (typeof rawUrl !== 'string') return null;
+  if (/[\u0000-\u001F\u007F]/.test(rawUrl)) return null;
+
+  const trimmed = rawUrl.trim();
+  if (!trimmed) return null;
+
+  const lower = trimmed.toLowerCase();
+  if (!lower.startsWith('http://') && !lower.startsWith('https://')) {
+    return null;
+  }
+
+  const afterScheme = trimmed.slice(trimmed.indexOf('://') + 3);
+  const authority = afterScheme.split(/[/?#]/)[0] || '';
+  if (!authority || authority.includes('@') || authority.includes('\\')) {
+    return null;
+  }
+
+  let parsed: URL;
+  try {
+    parsed = new URL(trimmed);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    return null;
+  }
+  if (parsed.username !== '' || parsed.password !== '') {
+    return null;
+  }
+
+  const host = parsed.hostname;
+  if (!host) return null;
+
+  const isIpv6 = host.startsWith('[') && host.endsWith(']');
+  const isIpv4 = /^\d{1,3}(\.\d{1,3}){3}$/.test(host);
+  const isLocalhost = host.toLowerCase() === 'localhost';
+
+  if (!isIpv6 && !isIpv4 && !isLocalhost) {
+    if (host.length > 253) return null;
+    const labels = host.split('.');
+    if (labels.length < 2) return null;
+    const validDnsHost = labels.every((label) =>
+      /^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/i.test(label)
+    );
+    if (!validDnsHost) return null;
+  }
+
+  return parsed.href;
+}
+
 function normalizeOrderStatus(value: unknown): string | null {
   if (typeof value !== 'string') return null;
   const trimmed = value.trim().toUpperCase();
@@ -1260,7 +1319,7 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
           .map((t: any) => ({
             company: typeof t.company === 'string' && t.company.trim() ? t.company.trim() : null,
             number: typeof t.number === 'string' && t.number.trim() ? t.number.trim() : null,
-            url: typeof t.url === 'string' && t.url.trim() ? t.url.trim() : null,
+            url: validateSafeTrackingUrl(t.url),
           })),
       };
     });
