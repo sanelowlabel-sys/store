@@ -10,6 +10,7 @@ import {
   CustomerProfile,
   CustomerSession,
   CustomerOrdersPage,
+  OrderMoney,
 } from '../types';
 
 export const SHOPIFY_STORE_DOMAIN =
@@ -920,40 +921,295 @@ export async function applyDiscountToCart(
 // Shopify Customer Account API Client Methods
 // ============================================================================
 
-export function transformCustomerOrder(node: any): CustomerAccountOrder {
-  const lineItems = (node.lineItems?.edges || []).map((e: any) => ({
-    id: e.node?.id || '',
-    title: e.node?.title || 'Sanelow Merch Piece',
-    quantity: typeof e.node?.quantity === 'number' ? e.node.quantity : 1,
-    variantTitle: e.node?.variantTitle || null,
-    price: e.node?.price || { amount: '0.00', currencyCode: DEFAULT_CURRENCY },
-    totalDiscount: e.node?.totalDiscount || undefined,
-    image: e.node?.image ? { url: e.node.image.url, altText: e.node.image.altText || null } : null,
-  }));
+export interface OrderMoneyValue {
+  amount?: string | number | null;
+  currencyCode?: string | null;
+}
 
-  const fulfillments = (node.fulfillments?.edges || []).map((e: any) => ({
-    id: e.node?.id || '',
-    status: e.node?.status || 'UNFULFILLED',
-    latestShipmentStatus: e.node?.latestShipmentStatus || null,
-    estimatedDeliveryAt: e.node?.estimatedDeliveryAt || null,
-    trackingInformation: (e.node?.trackingInformation || []).map((t: any) => ({
-      company: t.company || null,
-      number: t.number || null,
-      url: t.url || null,
-    })),
-  }));
+export interface ParsedOrderMoney {
+  amount: string;
+  currencyCode: string;
+  numericAmount: number;
+  formatted: string;
+}
+
+const ORDER_SUPPORTED_CURRENCIES: Set<string> | null =
+  typeof (Intl as { supportedValuesOf?: (key: string) => string[] }).supportedValuesOf === 'function'
+    ? new Set(
+        (Intl as { supportedValuesOf: (key: string) => string[] })
+          .supportedValuesOf('currency')
+          .map((code) => code.toUpperCase())
+      )
+    : null;
+
+/**
+ * Validates an order-specific MoneyV2 value without falling back to DEFAULT_CURRENCY or 0.00.
+ * Preserves legitimate zero amounts alongside their explicit ISO currency code.
+ */
+export function parseOrderMoney(money: OrderMoneyValue | null | undefined): ParsedOrderMoney | null {
+  if (!money || typeof money !== 'object' || Array.isArray(money)) return null;
+
+  const rawCurrency =
+    typeof money.currencyCode === 'string' ? money.currencyCode.trim().toUpperCase() : '';
+  if (!/^[A-Z]{3}$/.test(rawCurrency)) {
+    return null;
+  }
+  if (ORDER_SUPPORTED_CURRENCIES && !ORDER_SUPPORTED_CURRENCIES.has(rawCurrency)) {
+    return null;
+  }
+
+  let amountStr = '';
+  let numericAmount = NaN;
+
+  if (typeof money.amount === 'number') {
+    if (!Number.isFinite(money.amount) || money.amount < 0 || Object.is(money.amount, -0)) {
+      return null;
+    }
+    numericAmount = money.amount;
+    amountStr = money.amount.toString();
+  } else if (typeof money.amount === 'string') {
+    const trimmed = money.amount.trim();
+    if (!/^(?:\d+(?:\.\d+)?|\.\d+)$/.test(trimmed)) {
+      return null;
+    }
+    numericAmount = Number(trimmed);
+    if (!Number.isFinite(numericAmount) || numericAmount < 0) {
+      return null;
+    }
+    amountStr = trimmed;
+  } else {
+    return null;
+  }
 
   return {
-    id: node.id || '',
-    name: node.name || (node.number ? `#${node.number}` : 'Order'),
-    number: typeof node.number === 'number' ? node.number : undefined,
-    processedAt: node.processedAt || new Date().toISOString(),
-    financialStatus: node.financialStatus || 'PAID',
-    fulfillmentStatus: node.fulfillmentStatus || 'UNFULFILLED',
-    totalPrice: node.totalPrice || { amount: '0.00', currencyCode: DEFAULT_CURRENCY },
-    subtotal: node.subtotal,
-    totalTax: node.totalTax,
-    totalShipping: node.totalShipping,
+    amount: amountStr,
+    currencyCode: rawCurrency,
+    numericAmount,
+    formatted: formatPrice(numericAmount, rawCurrency),
+  };
+}
+
+function normalizeOrderMoney(money: unknown): OrderMoney | null {
+  const parsed = parseOrderMoney(money as OrderMoneyValue | null | undefined);
+  return parsed ? { amount: parsed.amount, currencyCode: parsed.currencyCode } : null;
+}
+
+const ISO_ORDER_DATE_ONLY_REGEX = /^(\d{4})-(\d{2})-(\d{2})$/;
+const ISO_ORDER_TIMESTAMP_REGEX =
+  /^(\d{4})-(\d{2})-(\d{2})[Tt](\d{2}):(\d{2})(?::(\d{2})(?:\.(\d{1,9}))?)?(?:([Zz])|([+-])(\d{2}):(\d{2}))$/;
+
+function isValidGregorianCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) {
+    return false;
+  }
+  if (month < 1 || month > 12 || day < 1) {
+    return false;
+  }
+  const isLeapYear = (year % 4 === 0 && year % 100 !== 0) || year % 400 === 0;
+  const daysInMonth = [
+    31,
+    isLeapYear ? 29 : 28,
+    31,
+    30,
+    31,
+    30,
+    31,
+    31,
+    30,
+    31,
+    30,
+    31,
+  ];
+  return day <= daysInMonth[month - 1];
+}
+
+/**
+ * Parses an order date string strictly. Accepts only ISO 8601 date-only (`YYYY-MM-DD`)
+ * and ISO 8601 timestamps with `Z` or explicit `±HH:MM` offset.
+ * Rejects slash dates, free-form text, impossible calendar dates, and invalid time/offset components before parsing.
+ */
+export function parseOrderDate(isoDate: unknown): Date | null {
+  if (typeof isoDate !== 'string') return null;
+  const trimmed = isoDate.trim();
+  if (!trimmed) return null;
+
+  const dateOnlyMatch = trimmed.match(ISO_ORDER_DATE_ONLY_REGEX);
+  if (dateOnlyMatch) {
+    const [, yearStr, monthStr, dayStr] = dateOnlyMatch;
+    const year = Number(yearStr);
+    const month = Number(monthStr);
+    const day = Number(dayStr);
+    if (!isValidGregorianCalendarDate(year, month, day)) {
+      return null;
+    }
+    const parsed = new Date(`${yearStr}-${monthStr}-${dayStr}T00:00:00.000Z`);
+    return Number.isNaN(parsed.getTime()) ? null : parsed;
+  }
+
+  const timestampMatch = trimmed.match(ISO_ORDER_TIMESTAMP_REGEX);
+  if (!timestampMatch) {
+    return null;
+  }
+
+  const [
+    ,
+    yearStr,
+    monthStr,
+    dayStr,
+    hourStr,
+    minuteStr,
+    secondStr,
+    fractionStr,
+    zuluMarker,
+    offsetSign,
+    offsetHourStr,
+    offsetMinuteStr,
+  ] = timestampMatch;
+
+  const year = Number(yearStr);
+  const month = Number(monthStr);
+  const day = Number(dayStr);
+  if (!isValidGregorianCalendarDate(year, month, day)) {
+    return null;
+  }
+
+  const hour = Number(hourStr);
+  const minute = Number(minuteStr);
+  const second = secondStr !== undefined ? Number(secondStr) : 0;
+  if (hour < 0 || hour > 23 || minute < 0 || minute > 59 || second < 0 || second > 59) {
+    return null;
+  }
+
+  let offsetSuffix = 'Z';
+  if (!zuluMarker) {
+    const offsetHour = Number(offsetHourStr);
+    const offsetMinute = Number(offsetMinuteStr);
+    if (offsetHour < 0 || offsetHour > 23 || offsetMinute < 0 || offsetMinute > 59) {
+      return null;
+    }
+    offsetSuffix = `${offsetSign}${offsetHourStr}:${offsetMinuteStr}`;
+  }
+
+  const normalizedSeconds = secondStr ?? '00';
+  const normalizedFraction = fractionStr ? `.${fractionStr.slice(0, 3).padEnd(3, '0')}` : '';
+  const canonicalIso = `${yearStr}-${monthStr}-${dayStr}T${hourStr}:${minuteStr}:${normalizedSeconds}${normalizedFraction}${offsetSuffix}`;
+  const parsed = new Date(canonicalIso);
+  return Number.isNaN(parsed.getTime()) ? null : parsed;
+}
+
+function normalizeOrderDateString(value: unknown): string | null {
+  const parsed = parseOrderDate(value);
+  return parsed ? (value as string).trim() : null;
+}
+
+function normalizeOrderStatus(value: unknown): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim().toUpperCase();
+  return trimmed || null;
+}
+
+function normalizeOrderQuantity(value: unknown): number | null {
+  if (
+    typeof value === 'number' &&
+    Number.isFinite(value) &&
+    Number.isInteger(value) &&
+    value >= 0 &&
+    !Object.is(value, -0)
+  ) {
+    return value;
+  }
+  return null;
+}
+
+export function transformCustomerOrder(node: any): CustomerAccountOrder {
+  if (!node || typeof node !== 'object') {
+    return {
+      id: '',
+      name: null,
+      number: undefined,
+      processedAt: null,
+      financialStatus: null,
+      fulfillmentStatus: null,
+      totalPrice: null,
+      subtotal: null,
+      totalTax: null,
+      totalShipping: null,
+      lineItems: [],
+      fulfillments: [],
+    };
+  }
+
+  const rawLineEdges = Array.isArray(node.lineItems?.edges) ? node.lineItems.edges : [];
+  const lineItems = rawLineEdges
+    .filter((e: any) => Boolean(e && typeof e === 'object' && e.node && typeof e.node === 'object'))
+    .map((e: any) => {
+      const lineNode = e.node;
+      const rawTitle = typeof lineNode.title === 'string' ? lineNode.title.trim() : '';
+      const rawVariantTitle =
+        typeof lineNode.variantTitle === 'string' ? lineNode.variantTitle.trim() : '';
+      const rawImgUrl = typeof lineNode.image?.url === 'string' ? lineNode.image.url.trim() : '';
+      const rawAltText =
+        typeof lineNode.image?.altText === 'string' ? lineNode.image.altText.trim() : '';
+
+      return {
+        id: typeof lineNode.id === 'string' ? lineNode.id.trim() : '',
+        title: rawTitle || null,
+        quantity: normalizeOrderQuantity(lineNode.quantity),
+        variantTitle: rawVariantTitle || null,
+        price: normalizeOrderMoney(lineNode.price),
+        totalDiscount:
+          lineNode.totalDiscount === undefined ? undefined : normalizeOrderMoney(lineNode.totalDiscount),
+        image: rawImgUrl ? { url: rawImgUrl, altText: rawAltText || null } : null,
+      };
+    });
+
+  const rawFulfillmentEdges = Array.isArray(node.fulfillments?.edges) ? node.fulfillments.edges : [];
+  const fulfillments = rawFulfillmentEdges
+    .filter((e: any) => Boolean(e && typeof e === 'object' && e.node && typeof e.node === 'object'))
+    .map((e: any) => {
+      const fulNode = e.node;
+      const rawTracking = Array.isArray(fulNode.trackingInformation)
+        ? fulNode.trackingInformation
+        : [];
+      return {
+        id: typeof fulNode.id === 'string' ? fulNode.id.trim() : '',
+        status: normalizeOrderStatus(fulNode.status),
+        latestShipmentStatus: normalizeOrderStatus(fulNode.latestShipmentStatus),
+        estimatedDeliveryAt: normalizeOrderDateString(fulNode.estimatedDeliveryAt),
+        trackingInformation: rawTracking
+          .filter((t: any) => Boolean(t && typeof t === 'object'))
+          .map((t: any) => ({
+            company: typeof t.company === 'string' && t.company.trim() ? t.company.trim() : null,
+            number: typeof t.number === 'string' && t.number.trim() ? t.number.trim() : null,
+            url: typeof t.url === 'string' && t.url.trim() ? t.url.trim() : null,
+          })),
+      };
+    });
+
+  const validNumber =
+    typeof node.number === 'number' &&
+    Number.isFinite(node.number) &&
+    Number.isSafeInteger(node.number) &&
+    node.number >= 0 &&
+    !Object.is(node.number, -0)
+      ? node.number
+      : undefined;
+
+  const rawName = typeof node.name === 'string' ? node.name.trim() : '';
+  const name = rawName || (validNumber !== undefined ? `#${validNumber}` : null);
+
+  return {
+    id: typeof node.id === 'string' ? node.id.trim() : '',
+    name,
+    number: validNumber,
+    processedAt: normalizeOrderDateString(node.processedAt),
+    financialStatus: normalizeOrderStatus(node.financialStatus),
+    fulfillmentStatus: normalizeOrderStatus(node.fulfillmentStatus),
+    totalPrice: normalizeOrderMoney(node.totalPrice),
+    subtotal: node.subtotal === undefined ? undefined : normalizeOrderMoney(node.subtotal),
+    totalTax: node.totalTax === undefined ? undefined : normalizeOrderMoney(node.totalTax),
+    totalShipping:
+      node.totalShipping === undefined ? undefined : normalizeOrderMoney(node.totalShipping),
     lineItems,
     fulfillments,
   };
