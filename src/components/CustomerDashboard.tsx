@@ -40,11 +40,12 @@ import {
   formatPrice,
   parseOrderMoney,
   parseOrderDate,
+  validateSafeTrackingUrl,
   SHOPIFY_CUSTOMER_ACCOUNT_URL,
   ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
 } from '../lib/shopify';
 import { buildOrderDetailPath } from '../lib/routes';
-export { buildOrderDetailPath };
+export { buildOrderDetailPath, validateSafeTrackingUrl };
 
 export type DashboardTab = 'overview' | 'orders' | 'order-detail' | 'saved' | 'profile';
 export type OrderStatusFilter = 'all' | 'fulfilled' | 'unfulfilled';
@@ -56,23 +57,115 @@ export interface OrderTrackingLink {
 }
 
 /**
- * Extract only genuine courier tracking links returned by the Shopify Customer Account API.
- * Never invents URLs or tracking milestones.
+ * Extract only genuine, safe courier tracking links returned by the Shopify Customer Account API.
+ * Validates URLs via the shared helper before deduplicating or rendering; never invents URLs or tracking milestones.
  */
 export function getOrderTrackingLinks(order: CustomerAccountOrder): OrderTrackingLink[] {
   const links: OrderTrackingLink[] = [];
+  const seenUrls = new Set<string>();
   for (const fulfillment of order.fulfillments || []) {
     for (const track of fulfillment.trackingInformation || []) {
-      const url = typeof track.url === 'string' ? track.url.trim() : '';
-      if (!url) continue;
+      const validatedUrl = validateSafeTrackingUrl(track?.url);
+      if (!validatedUrl) continue;
+      if (seenUrls.has(validatedUrl)) continue;
+      seenUrls.add(validatedUrl);
       links.push({
         company: (typeof track.company === 'string' && track.company.trim()) || 'Courier tracking',
         number: typeof track.number === 'string' && track.number.trim() ? track.number.trim() : null,
-        url,
+        url: validatedUrl,
       });
     }
   }
   return links;
+}
+
+export type ShipmentStatusCategory =
+  | 'delivered'
+  | 'transit'
+  | 'preparation'
+  | 'attempted_delivery'
+  | 'failure'
+  | 'unknown'
+  | 'missing';
+
+export interface ShipmentStatusPresentation {
+  category: ShipmentStatusCategory;
+  label: string;
+  className: string;
+}
+
+const SHIPMENT_STATUS_PRESENTATIONS: Record<string, ShipmentStatusPresentation> = {
+  DELIVERED: {
+    category: 'delivered',
+    label: 'Delivered',
+    className: 'text-emerald-700',
+  },
+  IN_TRANSIT: {
+    category: 'transit',
+    label: 'In transit',
+    className: 'text-sky-700',
+  },
+  OUT_FOR_DELIVERY: {
+    category: 'transit',
+    label: 'Out for delivery',
+    className: 'text-sky-700',
+  },
+  LABEL_PRINTED: {
+    category: 'preparation',
+    label: 'Label printed',
+    className: 'text-slate-700',
+  },
+  LABEL_PURCHASED: {
+    category: 'preparation',
+    label: 'Label purchased',
+    className: 'text-slate-700',
+  },
+  READY_FOR_PICKUP: {
+    category: 'preparation',
+    label: 'Ready for pickup',
+    className: 'text-sky-700',
+  },
+  CONFIRMED: {
+    category: 'preparation',
+    label: 'Shipment confirmed',
+    className: 'text-slate-700',
+  },
+  ATTEMPTED_DELIVERY: {
+    category: 'attempted_delivery',
+    label: 'Attempted delivery',
+    className: 'text-amber-700',
+  },
+  FAILURE: {
+    category: 'failure',
+    label: 'Delivery failed',
+    className: 'text-red-700',
+  },
+};
+
+/**
+ * Map fulfillment latestShipmentStatus strictly to honest visual semantics and labels.
+ * Only DELIVERED uses positive green styling; unknown/missing states never imply delivery progress.
+ */
+export function resolveShipmentStatusPresentation(
+  status: string | null | undefined
+): ShipmentStatusPresentation {
+  const normalized = typeof status === 'string' ? status.trim().toUpperCase() : '';
+  if (!normalized) {
+    return {
+      category: 'missing',
+      label: 'Shipment status unavailable',
+      className: 'text-[#64748b]',
+    };
+  }
+  const mapped = SHIPMENT_STATUS_PRESENTATIONS[normalized];
+  if (mapped) {
+    return mapped;
+  }
+  return {
+    category: 'unknown',
+    label: 'Unknown shipment status',
+    className: 'text-[#64748b]',
+  };
 }
 
 const RECOGNIZED_FULFILLED_STATUS = 'FULFILLED';
@@ -2671,79 +2764,85 @@ export function CustomerDashboardAuthenticatedView({
                                   </div>
                                 ) : (
                                   <div className="space-y-3">
-                                    {activeOrder.fulfillments.map((f, idx) => (
-                                      <div
-                                        key={f.id || idx}
-                                        className="p-5 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] space-y-3"
-                                      >
-                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#e2e8f0] pb-2">
-                                          <div className="flex flex-wrap items-center gap-2 text-xs font-mono uppercase">
-                                            <span className="font-bold text-[#0f172a]">
-                                              Package {idx + 1}
-                                            </span>
-                                            <span className="text-[#cbd5e1]">·</span>
-                                            <span className="font-semibold text-[#475569]">
-                                              {formatFulfillmentLabel(f.status)}
-                                            </span>
-                                            {f.latestShipmentStatus && (
-                                              <>
-                                                <span className="text-[#cbd5e1]">·</span>
-                                                <span className="font-semibold text-emerald-700">
-                                                  {f.latestShipmentStatus.replace(/_/g, ' ')}
-                                                </span>
-                                              </>
-                                            )}
-                                          </div>
-
-                                          {typeof f.estimatedDeliveryAt === 'string' &&
-                                            f.estimatedDeliveryAt.trim().length > 0 && (
-                                              <span className="text-xs font-mono text-[#64748b] tabular-nums">
-                                                Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
+                                    {activeOrder.fulfillments.map((f, idx) => {
+                                      const shipmentStatus = resolveShipmentStatusPresentation(
+                                        f.latestShipmentStatus
+                                      );
+                                      return (
+                                        <div
+                                          key={f.id || idx}
+                                          className="p-5 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] space-y-3"
+                                        >
+                                          <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#e2e8f0] pb-2">
+                                            <div className="flex flex-wrap items-center gap-2 text-xs font-mono uppercase">
+                                              <span className="font-bold text-[#0f172a]">
+                                                Package {idx + 1}
                                               </span>
-                                            )}
-                                        </div>
-
-                                        {f.trackingInformation && f.trackingInformation.length > 0 ? (
-                                          <div className="space-y-2">
-                                            {f.trackingInformation.map((track, tIdx) => (
-                                              <div
-                                                key={tIdx}
-                                                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white rounded-lg border border-[#e2e8f0]"
+                                              <span className="text-[#cbd5e1]">·</span>
+                                              <span className="font-semibold text-[#475569]">
+                                                {formatFulfillmentLabel(f.status)}
+                                              </span>
+                                              <span className="text-[#cbd5e1]">·</span>
+                                              <span
+                                                className={`font-semibold normal-case ${shipmentStatus.className}`}
                                               >
-                                                <div>
-                                                  <p className="text-xs font-bold text-[#0f172a]">
-                                                    {track.company || 'Courier'}
-                                                  </p>
-                                                  <p className="text-xs font-mono text-[#64748b] tabular-nums">
-                                                    Tracking #: {track.number || 'Not listed'}
-                                                  </p>
-                                                </div>
+                                                {shipmentStatus.label}
+                                              </span>
+                                            </div>
 
-                                                {track.url ? (
-                                                  <a
-                                                    href={track.url}
-                                                    target="_blank"
-                                                    rel="noopener noreferrer"
-                                                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                                                  >
-                                                    <span>Track courier</span>
-                                                    <ExternalLink className="w-3.5 h-3.5" />
-                                                  </a>
-                                                ) : (
-                                                  <span className="text-[11px] text-[#64748b] font-mono">
-                                                    Tracking URL not provided by carrier
-                                                  </span>
-                                                )}
-                                              </div>
-                                            ))}
+                                            {typeof f.estimatedDeliveryAt === 'string' &&
+                                              f.estimatedDeliveryAt.trim().length > 0 && (
+                                                <span className="text-xs font-mono text-[#64748b] tabular-nums">
+                                                  Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
+                                                </span>
+                                              )}
                                           </div>
-                                        ) : (
-                                          <p className="text-xs text-[#64748b]">
-                                            No tracking information is available for this fulfillment yet.
-                                          </p>
-                                        )}
-                                      </div>
-                                    ))}
+
+                                          {f.trackingInformation && f.trackingInformation.length > 0 ? (
+                                            <div className="space-y-2">
+                                              {f.trackingInformation.map((track, tIdx) => {
+                                                const safeTrackingUrl = validateSafeTrackingUrl(track.url);
+                                                return (
+                                                  <div
+                                                    key={tIdx}
+                                                    className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white rounded-lg border border-[#e2e8f0]"
+                                                  >
+                                                    <div>
+                                                      <p className="text-xs font-bold text-[#0f172a]">
+                                                        {track.company || 'Courier'}
+                                                      </p>
+                                                      <p className="text-xs font-mono text-[#64748b] tabular-nums">
+                                                        Tracking #: {track.number || 'Not listed'}
+                                                      </p>
+                                                    </div>
+
+                                                    {safeTrackingUrl ? (
+                                                      <a
+                                                        href={safeTrackingUrl}
+                                                        target="_blank"
+                                                        rel="noopener noreferrer"
+                                                        className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                                                      >
+                                                        <span>Track courier</span>
+                                                        <ExternalLink className="w-3.5 h-3.5" />
+                                                      </a>
+                                                    ) : (
+                                                      <span className="text-[11px] text-[#64748b] font-mono">
+                                                        Tracking link unavailable
+                                                      </span>
+                                                    )}
+                                                  </div>
+                                                );
+                                              })}
+                                            </div>
+                                          ) : (
+                                            <p className="text-xs text-[#64748b]">
+                                              No tracking information is available for this fulfillment yet.
+                                            </p>
+                                          )}
+                                        </div>
+                                      );
+                                    })}
                                   </div>
                                 )}
                               </>
