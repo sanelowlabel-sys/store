@@ -43,6 +43,8 @@ import {
   SHOPIFY_CUSTOMER_ACCOUNT_URL,
   ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
 } from '../lib/shopify';
+import { buildOrderDetailPath } from '../lib/routes';
+export { buildOrderDetailPath };
 
 export type DashboardTab = 'overview' | 'orders' | 'order-detail' | 'saved' | 'profile';
 export type OrderStatusFilter = 'all' | 'fulfilled' | 'unfulfilled';
@@ -200,6 +202,106 @@ function formatOrderMoneyOrUnavailable(
   unavailableLabel: string
 ): string {
   return parseOrderMoney(money)?.formatted ?? unavailableLabel;
+}
+
+function getOrderLinkTarget(order: CustomerAccountOrder): string {
+  if (typeof order.id === 'string' && order.id.trim().length > 0) {
+    return order.id;
+  }
+  if (typeof order.name === 'string' && order.name.trim().length > 0) {
+    return order.name;
+  }
+  if (
+    typeof order.number === 'number' &&
+    Number.isSafeInteger(order.number) &&
+    order.number >= 0 &&
+    !Object.is(order.number, -0)
+  ) {
+    return String(order.number);
+  }
+  return '';
+}
+
+function parseStrictOrderNumberToken(token: string): number | null {
+  if (!/^\d+$/.test(token)) return null;
+  const parsed = Number(token);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
+function isValidSourceOrderNumber(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    !Object.is(value, -0)
+  );
+}
+
+export type LoadedOrderMatchResult =
+  | { status: 'none' }
+  | { status: 'matched'; order: CustomerAccountOrder; matchedBy: 'id' | 'name' | 'number' }
+  | { status: 'ambiguous'; matchedBy: 'id' | 'name' | 'number' }
+  | { status: 'not_found' };
+
+export function resolveLoadedOrderMatch(
+  orders: readonly CustomerAccountOrder[],
+  selectedOrderId: string | null | undefined
+): LoadedOrderMatchResult {
+  if (typeof selectedOrderId !== 'string') {
+    return { status: 'none' };
+  }
+  const target = selectedOrderId.trim();
+  if (!target) {
+    return { status: 'none' };
+  }
+
+  // Wrong resource-type GIDs (e.g. DraftOrder, Customer) must never match an Order or fall through to numeric matching.
+  if (target.startsWith('gid://') && !target.startsWith('gid://shopify/Order/')) {
+    return { status: 'not_found' };
+  }
+
+  const candidates = orders.filter(
+    (o): o is CustomerAccountOrder => Boolean(o && typeof o === 'object')
+  );
+
+  // Tier 1: Exact order ID
+  const idMatches = candidates.filter(
+    (o) => typeof o.id === 'string' && o.id.trim().length > 0 && o.id === target
+  );
+  if (idMatches.length === 1) {
+    return { status: 'matched', order: idMatches[0], matchedBy: 'id' };
+  }
+  if (idMatches.length > 1) {
+    return { status: 'ambiguous', matchedBy: 'id' };
+  }
+
+  // Tier 2: Exact order name
+  const nameMatches = candidates.filter(
+    (o) => typeof o.name === 'string' && o.name.trim().length > 0 && o.name === target
+  );
+  if (nameMatches.length === 1) {
+    return { status: 'matched', order: nameMatches[0], matchedBy: 'name' };
+  }
+  if (nameMatches.length > 1) {
+    return { status: 'ambiguous', matchedBy: 'name' };
+  }
+
+  // Tier 3: Strictly validated decimal-integer order number
+  const targetNumber = parseStrictOrderNumberToken(target);
+  if (targetNumber !== null) {
+    const numberMatches = candidates.filter(
+      (o) => isValidSourceOrderNumber(o.number) && o.number === targetNumber
+    );
+    if (numberMatches.length === 1) {
+      return { status: 'matched', order: numberMatches[0], matchedBy: 'number' };
+    }
+    if (numberMatches.length > 1) {
+      return { status: 'ambiguous', matchedBy: 'number' };
+    }
+  }
+
+  return { status: 'not_found' };
 }
 
 // ============================================================================
@@ -1227,6 +1329,7 @@ export interface CustomerDashboardProps {
   initialTab?: DashboardTab;
   initialOrderId?: string;
   onNavigateHome: () => void;
+  onNavigateAccountPath?: (path: string) => void;
   currency?: string;
   savedItems?: Product[];
   isSavedItemsDisabled?: boolean;
@@ -1245,6 +1348,7 @@ export interface CustomerDashboardAuthenticatedViewProps {
   profile: CustomerProfile | null;
   orders: CustomerAccountOrder[];
   activeOrder: CustomerAccountOrder | null;
+  isOrderSelectionAmbiguous?: boolean;
   isDataLoading: boolean;
   isPaginating: boolean;
   hasAttemptedOrdersLoad?: boolean;
@@ -1287,6 +1391,7 @@ export function CustomerDashboardAuthenticatedView({
   profile,
   orders,
   activeOrder,
+  isOrderSelectionAmbiguous = false,
   isDataLoading,
   isPaginating,
   hasAttemptedOrdersLoad = true,
@@ -1952,14 +2057,19 @@ export function CustomerDashboardAuthenticatedView({
                               </div>
                             </div>
 
-                            <button
-                              type="button"
-                              onClick={() => onSelectOrder(order.id)}
+                            <a
+                              href={buildOrderDetailPath(getOrderLinkTarget(order))}
+                              onClick={(e) => {
+                                if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                                  e.preventDefault();
+                                  onSelectOrder(getOrderLinkTarget(order));
+                                }
+                              }}
                               className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] text-xs font-semibold transition-colors self-start sm:self-auto cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                             >
                               <span>Details & tracking</span>
                               <ChevronRight className="w-3.5 h-3.5" />
-                            </button>
+                            </a>
                           </div>
                         );
                       })}
@@ -2345,14 +2455,19 @@ export function CustomerDashboardAuthenticatedView({
                                     </a>
                                   ))}
 
-                                  <button
-                                    type="button"
-                                    onClick={() => onSelectOrder(order.id)}
+                                  <a
+                                    href={buildOrderDetailPath(getOrderLinkTarget(order))}
+                                    onClick={(e) => {
+                                      if (!e.metaKey && !e.ctrlKey && !e.shiftKey && !e.altKey) {
+                                        e.preventDefault();
+                                        onSelectOrder(getOrderLinkTarget(order));
+                                      }
+                                    }}
                                     className="inline-flex items-center gap-1.5 min-h-[38px] px-3.5 py-1.5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                                   >
                                     <span>View details</span>
                                     <ChevronRight className="w-3.5 h-3.5" />
-                                  </button>
+                                  </a>
                                 </div>
                               </div>
                             </article>
@@ -2419,10 +2534,14 @@ export function CustomerDashboardAuthenticatedView({
                   <div className="bg-white border border-[#e2e8f0] rounded-2xl p-8 text-center space-y-3">
                     <AlertCircle className="w-8 h-8 text-amber-500 mx-auto" />
                     <h3 className="text-sm font-heading font-extrabold text-[#0f172a]">
-                      Order record not found
+                      {isOrderSelectionAmbiguous
+                        ? 'Multiple matching orders found'
+                        : 'Order not found in the loaded orders'}
                     </h3>
                     <p className="text-xs text-[#64748b] max-w-sm mx-auto">
-                      The requested order could not be located on the currently loaded page.
+                      {isOrderSelectionAmbiguous
+                        ? 'Multiple orders in the loaded orders match this identifier. Return to Orders and select an order by its unique ID.'
+                        : 'Order not found in the loaded orders. Other pages of your account order history are not searched automatically here.'}
                     </p>
                     <button
                       type="button"
@@ -3110,6 +3229,7 @@ export function CustomerDashboard({
   initialTab = 'overview',
   initialOrderId,
   onNavigateHome,
+  onNavigateAccountPath,
   currency = 'USD',
   savedItems = [],
   isSavedItemsDisabled = false,
@@ -3224,10 +3344,10 @@ export function CustomerDashboard({
     endCursor,
   } = dashState;
 
-  // Find active order for detail view
-  const activeOrder = selectedOrderId
-    ? orders.find((o) => o.id === selectedOrderId || o.name === selectedOrderId || String(o.number) === selectedOrderId) || null
-    : null;
+  // Find active order for detail view using strict tiered matching
+  const orderMatchResult = resolveLoadedOrderMatch(orders, selectedOrderId);
+  const activeOrder = orderMatchResult.status === 'matched' ? orderMatchResult.order : null;
+  const isOrderSelectionAmbiguous = orderMatchResult.status === 'ambiguous';
 
   // Fallback Hosted Account URL
   const hostedUrl = session?.hostedFallbackUrl || SHOPIFY_CUSTOMER_ACCOUNT_URL || 'https://shopify.com/79461089448/account';
@@ -3446,6 +3566,7 @@ export function CustomerDashboard({
       profile={profile}
       orders={orders}
       activeOrder={activeOrder}
+      isOrderSelectionAmbiguous={isOrderSelectionAmbiguous}
       isDataLoading={isDataLoading}
       isPaginating={isPaginating}
       hasAttemptedOrdersLoad={hasAttemptedOrdersLoad}
@@ -3464,9 +3585,27 @@ export function CustomerDashboard({
       savedItems={savedItems}
       isSavedItemsDisabled={isSavedItemsDisabled}
       isSessionVerifying={isSessionVerifying}
-      onSelectTab={(tab) => controllerRef.current?.selectTab(tab)}
-      onSelectOrder={(orderId) => controllerRef.current?.selectOrder(orderId)}
-      onClearSelectedOrder={() => controllerRef.current?.clearSelectedOrder()}
+      onSelectTab={(tab) => {
+        controllerRef.current?.selectTab(tab);
+        if (onNavigateAccountPath) {
+          const pathByTab: Record<DashboardTab, string> = {
+            overview: '/account',
+            orders: '/account/orders',
+            'order-detail': '/account/orders',
+            saved: '/account/saved',
+            profile: '/account/profile',
+          };
+          onNavigateAccountPath(pathByTab[tab]);
+        }
+      }}
+      onSelectOrder={(orderId) => {
+        controllerRef.current?.selectOrder(orderId);
+        onNavigateAccountPath?.(buildOrderDetailPath(orderId));
+      }}
+      onClearSelectedOrder={() => {
+        controllerRef.current?.clearSelectedOrder();
+        onNavigateAccountPath?.('/account/orders');
+      }}
       onOrderSearchChange={setOrderSearch}
       onOrderStatusFilterChange={setOrderStatusFilter}
       onResetOrderFilters={() => {
