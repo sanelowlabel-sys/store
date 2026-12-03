@@ -64,6 +64,9 @@ import webhookHandler, {
 import {
   transformCustomerOrder,
   transformCustomerProfile,
+  parseOrderMoney,
+  parseOrderDate,
+  formatPrice,
   fetchLiveCatalogue,
   fetchProductByHandle,
   setCustomShopifyFetchForTest,
@@ -8002,4 +8005,506 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
       }
     }
   });
+
+  // --------------------------------------------------------------------------
+  // TEST 20: Order-Data Truthfulness (Pass 1)
+  // --------------------------------------------------------------------------
+  await t.test('20. Order normalization and dashboard rendering never fabricate missing order facts', () => {
+    // 20.1 transformCustomerOrder removes fabricated defaults on sparse/missing fields
+    const sparseOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/5001',
+      name: '   ',
+      number: -5,
+      processedAt: null,
+      financialStatus: '',
+      fulfillmentStatus: undefined,
+      totalPrice: null,
+      subtotal: { amount: 'bad', currencyCode: 'USD' },
+      totalTax: { amount: '125abc', currencyCode: 'USD' },
+      totalShipping: { amount: '10.00', currencyCode: 'ZZZ' },
+      lineItems: {
+        edges: [
+          null,
+          { node: null },
+          {
+            node: {
+              id: 'gid://shopify/LineItem/sparse-1',
+              title: '   ',
+              quantity: null,
+              price: { amount: '-1.00', currencyCode: 'USD' },
+            },
+          },
+          {
+            node: {
+              id: 'gid://shopify/LineItem/sparse-2',
+              title: 'Invalid Qty Item',
+              quantity: 1.5,
+              price: { amount: '12.', currencyCode: 'ZAR' },
+            },
+          },
+        ],
+      },
+      fulfillments: {
+        edges: [
+          null,
+          { node: null },
+          {
+            node: {
+              id: 'gid://shopify/Fulfillment/sparse-1',
+              status: null,
+              latestShipmentStatus: '  ',
+              estimatedDeliveryAt: '2026-02-31T10:00:00Z',
+              trackingInformation: [null, { company: ' ', number: '', url: '  ' }],
+            },
+          },
+        ],
+      },
+    });
+
+    assert.equal(sparseOrder.id, 'gid://shopify/Order/5001');
+    assert.equal(sparseOrder.name, null, 'Missing name without valid number must normalize to null, never "Order"');
+    assert.equal(sparseOrder.number, undefined);
+    assert.equal(sparseOrder.processedAt, null, 'Missing processedAt must normalize to null, never today');
+    assert.equal(sparseOrder.financialStatus, null, 'Missing financialStatus must not default to PAID');
+    assert.equal(sparseOrder.fulfillmentStatus, null, 'Missing fulfillmentStatus must not default to UNFULFILLED');
+    assert.equal(sparseOrder.totalPrice, null, 'Missing totalPrice must normalize to null, never 0.00 USD');
+    assert.equal(sparseOrder.subtotal, null);
+    assert.equal(sparseOrder.totalTax, null);
+    assert.equal(sparseOrder.totalShipping, null);
+    assert.equal(sparseOrder.lineItems.length, 2);
+    assert.equal(sparseOrder.lineItems[0].title, null, 'Missing item title must not invent "Sanelow Merch Piece"');
+    assert.equal(sparseOrder.lineItems[0].quantity, null, 'Missing item quantity must not invent 1');
+    assert.equal(sparseOrder.lineItems[0].price, null);
+    assert.equal(sparseOrder.lineItems[1].quantity, null, 'Non-integer quantity must normalize to null');
+    assert.equal(sparseOrder.lineItems[1].price, null);
+    assert.equal(sparseOrder.fulfillments.length, 1);
+    assert.equal(sparseOrder.fulfillments[0].status, null);
+    assert.equal(sparseOrder.fulfillments[0].latestShipmentStatus, null);
+    assert.equal(sparseOrder.fulfillments[0].estimatedDeliveryAt, null);
+    assert.deepEqual(sparseOrder.fulfillments[0].trackingInformation, [{ company: null, number: null, url: null }]);
+
+    // 20.2 transformCustomerOrder(null) does not throw
+    const nullOrder = transformCustomerOrder(null);
+    assert.equal(nullOrder.id, '');
+    assert.equal(nullOrder.name, null);
+    assert.equal(nullOrder.processedAt, null);
+    assert.equal(nullOrder.financialStatus, null);
+    assert.equal(nullOrder.fulfillmentStatus, null);
+    assert.equal(nullOrder.totalPrice, null);
+    assert.deepEqual(nullOrder.lineItems, []);
+    assert.deepEqual(nullOrder.fulfillments, []);
+
+    // 20.3 parseOrderMoney validates amount + ISO currency without fallback, preserving valid zeros and currencies
+    const zeroUsd = parseOrderMoney({ amount: '0.00', currencyCode: 'usd' });
+    assert.ok(zeroUsd);
+    assert.equal(zeroUsd.amount, '0.00');
+    assert.equal(zeroUsd.currencyCode, 'USD');
+    assert.equal(zeroUsd.numericAmount, 0);
+    assert.equal(zeroUsd.formatted, '$0.00 USD');
+
+    const zeroZar = parseOrderMoney({ amount: 0, currencyCode: 'ZAR' });
+    assert.ok(zeroZar);
+    assert.equal(zeroZar.currencyCode, 'ZAR');
+    assert.equal(zeroZar.numericAmount, 0);
+    assert.equal(zeroZar.formatted, formatPrice(0, 'ZAR'));
+
+    const positiveEur = parseOrderMoney({ amount: '49.50', currencyCode: 'EUR' });
+    assert.ok(positiveEur);
+    assert.equal(positiveEur.currencyCode, 'EUR');
+    assert.equal(positiveEur.formatted, formatPrice(49.5, 'EUR'));
+
+    const invalidMonies = [
+      null,
+      undefined,
+      {},
+      { amount: '', currencyCode: 'USD' },
+      { amount: '   ', currencyCode: 'USD' },
+      { amount: '-1.00', currencyCode: 'USD' },
+      { amount: '-0.00', currencyCode: 'USD' },
+      { amount: -0, currencyCode: 'USD' },
+      { amount: Number.NaN, currencyCode: 'USD' },
+      { amount: Number.POSITIVE_INFINITY, currencyCode: 'USD' },
+      { amount: '125abc', currencyCode: 'USD' },
+      { amount: '12.', currencyCode: 'USD' },
+      { amount: '1,234.00', currencyCode: 'USD' },
+      { amount: '10.00', currencyCode: '' },
+      { amount: '10.00', currencyCode: '   ' },
+      { amount: '10.00', currencyCode: null },
+      { amount: '10.00', currencyCode: 'ZZZ' },
+      { amount: '10.00', currencyCode: 'XXX' },
+      { amount: '10.00', currencyCode: 'US' },
+    ];
+    for (const invalid of invalidMonies) {
+      assert.equal(parseOrderMoney(invalid as any), null, `Expected invalid money to return null: ${JSON.stringify(invalid)}`);
+    }
+
+    // 20.4 parseOrderDate enforces explicit ISO formats and rejects slash dates, free-form text, impossible calendar dates, non-leap Feb 29, and invalid time/offset values
+    const validOrderDates = [
+      '2026-08-20T15:00:00Z',
+      '2026-08-20T15:00:00.123Z',
+      '2026-08-20T15:00:00.123456+02:00',
+      '2026-08-20T15:00:00-05:00',
+      '2026-08-20T15:00Z',
+      '2026-08-20t15:00:00z',
+      '2026-08-20',
+      '2024-02-29',
+      '2024-02-29T12:00:00Z',
+      '2000-02-29',
+    ];
+    for (const validDate of validOrderDates) {
+      const parsedValid = parseOrderDate(validDate);
+      assert.ok(parsedValid instanceof Date && !Number.isNaN(parsedValid.getTime()), `Expected valid ISO date to parse: ${validDate}`);
+    }
+    assert.equal(parseOrderDate('2024-02-29')?.toISOString(), '2024-02-29T00:00:00.000Z');
+    assert.equal(parseOrderDate('2026-08-20T15:00:00+02:00')?.toISOString(), '2026-08-20T13:00:00.000Z');
+
+    const invalidOrderDates: unknown[] = [
+      null,
+      undefined,
+      '',
+      '   ',
+      'not-a-date',
+      '0',
+      '12345',
+      // Slash dates & free-form text
+      '02/30/2026',
+      '08/20/2026',
+      '2026/08/20',
+      'Aug 20, 2026',
+      'Wed, 20 Aug 2026 15:00:00 GMT',
+      // Impossible calendar dates & non-leap Feb 29
+      '2026-02-30',
+      '2026-02-30T10:00:00Z',
+      '2026-02-31',
+      '2026-02-31T10:00:00Z',
+      '2026-04-31',
+      '2026-13-01',
+      '2026-00-10',
+      '2025-02-29',
+      '2025-02-29T12:00:00Z',
+      '1900-02-29',
+      // Invalid time & offset values
+      '2026-08-20T24:00:00Z',
+      '2026-08-20T25:00:00Z',
+      '2026-08-20T15:60:00Z',
+      '2026-08-20T15:00:60Z',
+      '2026-08-20T15:00:00',
+      '2026-08-20 15:00:00Z',
+      '2026-08-20T15:00:00+25:00',
+      '2026-08-20T15:00:00-24:00',
+      '2026-08-20T15:00:00+02:60',
+      '2026-08-20T15:00:00+02',
+      '2026-08-20T15:00:00+0200',
+      '2026-08-20T15:00:00UTC',
+      '2026-08-20T15:00:00.Z',
+    ];
+    for (const invalidDate of invalidOrderDates) {
+      assert.equal(parseOrderDate(invalidDate), null, `Expected invalid order date to return null: ${String(invalidDate)}`);
+    }
+
+    // Real normalizer tests for invalid vs valid processedAt & estimatedDeliveryAt
+    const normalizedInvalidDatesOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/5004',
+      name: '#5004',
+      processedAt: '02/30/2026',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'UNFULFILLED',
+      totalPrice: { amount: '50.00', currencyCode: 'USD' },
+      lineItems: { edges: [] },
+      fulfillments: {
+        edges: [
+          {
+            node: {
+              id: 'gid://shopify/Fulfillment/invalid-eta-1',
+              status: 'OPEN',
+              estimatedDeliveryAt: '2025-02-29',
+              trackingInformation: [],
+            },
+          },
+          {
+            node: {
+              id: 'gid://shopify/Fulfillment/invalid-eta-2',
+              status: 'OPEN',
+              estimatedDeliveryAt: '2026-08-20T15:00:00+25:00',
+              trackingInformation: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(normalizedInvalidDatesOrder.processedAt, null, 'Slash date 02/30/2026 must normalize to null');
+    assert.equal(normalizedInvalidDatesOrder.fulfillments[0].estimatedDeliveryAt, null, 'Non-leap Feb 29 must normalize to null');
+    assert.equal(normalizedInvalidDatesOrder.fulfillments[1].estimatedDeliveryAt, null, 'Invalid offset +25:00 must normalize to null');
+
+    const normalizedValidDatesOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/5005',
+      name: '#5005',
+      processedAt: '2024-02-29T14:30:00+02:00',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'FULFILLED',
+      totalPrice: { amount: '50.00', currencyCode: 'USD' },
+      lineItems: { edges: [] },
+      fulfillments: {
+        edges: [
+          {
+            node: {
+              id: 'gid://shopify/Fulfillment/valid-leap-eta',
+              status: 'SUCCESS',
+              estimatedDeliveryAt: '2024-02-29',
+              trackingInformation: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(normalizedValidDatesOrder.processedAt, '2024-02-29T14:30:00+02:00');
+    assert.equal(normalizedValidDatesOrder.fulfillments[0].estimatedDeliveryAt, '2024-02-29');
+
+    // 20.5 Legitimate zero amounts, distinct order currencies, quantity 0, and explicit statuses are preserved
+    const validMixedOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/5002',
+      number: 5002,
+      processedAt: '2026-09-01T12:00:00Z',
+      financialStatus: 'partially_refunded',
+      fulfillmentStatus: 'partially_fulfilled',
+      totalPrice: { amount: '0.00', currencyCode: 'ZAR' },
+      subtotal: { amount: '0.00', currencyCode: 'ZAR' },
+      totalTax: { amount: '0.00', currencyCode: 'ZAR' },
+      totalShipping: { amount: '0.00', currencyCode: 'ZAR' },
+      lineItems: {
+        edges: [
+          {
+            node: {
+              id: 'gid://shopify/LineItem/valid-0',
+              title: 'Complimentary Studio Sticker',
+              quantity: 0,
+              price: { amount: '0.00', currencyCode: 'ZAR' },
+            },
+          },
+        ],
+      },
+      fulfillments: {
+        edges: [
+          {
+            node: {
+              id: 'gid://shopify/Fulfillment/valid-1',
+              status: 'open',
+              estimatedDeliveryAt: '2026-09-05T12:00:00Z',
+              trackingInformation: [],
+            },
+          },
+        ],
+      },
+    });
+    assert.equal(validMixedOrder.name, '#5002');
+    assert.equal(validMixedOrder.financialStatus, 'PARTIALLY_REFUNDED');
+    assert.equal(validMixedOrder.fulfillmentStatus, 'PARTIALLY_FULFILLED');
+    assert.deepEqual(validMixedOrder.totalPrice, { amount: '0.00', currencyCode: 'ZAR' });
+    assert.equal(validMixedOrder.lineItems[0].quantity, 0);
+    assert.equal(validMixedOrder.fulfillments[0].status, 'OPEN');
+
+    // 20.6 Unknown and missing fulfillment statuses are excluded from fulfilled/unfulfilled filters
+    const unknownStatusOrder = transformCustomerOrder({
+      id: 'gid://shopify/Order/5003',
+      name: '#5003',
+      processedAt: '2026-09-02T10:00:00Z',
+      financialStatus: 'CUSTOM_PAYMENT_STATE',
+      fulfillmentStatus: 'CUSTOM_HOLD',
+      totalPrice: { amount: '20.00', currencyCode: 'EUR' },
+      lineItems: { edges: [] },
+      fulfillments: { edges: [] },
+    });
+    assert.equal(unknownStatusOrder.financialStatus, 'CUSTOM_PAYMENT_STATE');
+    assert.equal(unknownStatusOrder.fulfillmentStatus, 'CUSTOM_HOLD');
+
+    const mixForFilters = [sparseOrder, validMixedOrder, unknownStatusOrder];
+    assert.equal(filterLoadedOrders(mixForFilters, '', 'all').length, 3);
+    assert.equal(filterLoadedOrders(mixForFilters, '', 'fulfilled').length, 0);
+    assert.deepEqual(
+      filterLoadedOrders(mixForFilters, '', 'unfulfilled').map((o) => o.id),
+      ['gid://shopify/Order/5002']
+    );
+
+    // 20.7 Dashboard renders neutral labels in Overview, Orders list, and Order Detail without fabricated defaults
+    const sharedViewProps: CustomerDashboardAuthenticatedViewProps = {
+      activeTab: 'overview',
+      selectedOrderId: null,
+      customerDisplayName: 'Sanelow Collector',
+      customerEmail: 'collector@example.com',
+      profile: null,
+      orders: [sparseOrder, validMixedOrder, unknownStatusOrder],
+      activeOrder: null,
+      isDataLoading: false,
+      isPaginating: false,
+      hasAttemptedOrdersLoad: true,
+      dataError: null,
+      isLoggingOut: false,
+      hasNextPage: false,
+      hasPrevPage: false,
+      startCursor: null,
+      endCursor: null,
+      orderSearch: '',
+      orderStatusFilter: 'all',
+      hostedUrl: 'https://shopify.com/79461089448/account',
+      currency: 'USD',
+      savedItems: [],
+      isSavedItemsDisabled: false,
+      onSelectTab: () => {},
+      onSelectOrder: () => {},
+      onClearSelectedOrder: () => {},
+      onOrderSearchChange: () => {},
+      onOrderStatusFilterChange: () => {},
+      onResetOrderFilters: () => {},
+      onRefreshDashboard: () => {},
+      onLoadOrdersPage: () => {},
+      onNavigateHome: () => {},
+      onLogout: () => {},
+    };
+
+    const overviewHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'overview',
+      })
+    );
+    assert.ok(overviewHtml.includes('Order number unavailable'));
+    assert.ok(overviewHtml.includes('Date unavailable'));
+    assert.ok(overviewHtml.includes('Payment status unavailable'));
+    assert.ok(overviewHtml.includes('Fulfillment status unavailable'));
+    assert.ok(overviewHtml.includes('Total unavailable'));
+    assert.ok(overviewHtml.includes(formatPrice(0, 'ZAR')), 'Overview must format order total with its own ZAR currency, not UI USD');
+    assert.ok(overviewHtml.includes(formatPrice(20, 'EUR')), 'Overview must format order total with its own EUR currency');
+    assert.ok(!overviewHtml.includes('Invalid Date'));
+    assert.ok(!overviewHtml.includes('Sanelow Merch Piece'));
+
+    const ordersHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'orders',
+      })
+    );
+    assert.ok(ordersHtml.includes('Order number unavailable'));
+    assert.ok(ordersHtml.includes('Date unavailable'));
+    assert.ok(ordersHtml.includes('Total unavailable'));
+    assert.ok(ordersHtml.includes('Item title unavailable'));
+    assert.ok(ordersHtml.includes('Payment status unavailable'));
+    assert.ok(ordersHtml.includes('Fulfillment status unavailable'));
+    assert.ok(ordersHtml.includes('PARTIALLY_REFUNDED'));
+    assert.ok(ordersHtml.includes('PARTIALLY FULFILLED'));
+    assert.ok(ordersHtml.includes('CUSTOM HOLD'));
+    assert.ok(!ordersHtml.includes('text-emerald-700">CUSTOM HOLD'), 'Unknown status must not receive positive fulfilled styling');
+    assert.ok(!ordersHtml.includes('text-emerald-700">Fulfillment status unavailable'));
+
+    const sparseDetailHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'order-detail',
+        selectedOrderId: sparseOrder.id,
+        activeOrder: sparseOrder,
+      })
+    );
+    assert.ok(sparseDetailHtml.includes('Order number unavailable'));
+    assert.ok(sparseDetailHtml.includes('Date unavailable'));
+    assert.ok(sparseDetailHtml.includes('Payment status unavailable'));
+    assert.ok(sparseDetailHtml.includes('Fulfillment status unavailable'));
+    assert.ok(sparseDetailHtml.includes('Item title unavailable'));
+    assert.ok(sparseDetailHtml.includes('Quantity unavailable'));
+    assert.ok(sparseDetailHtml.includes('Price unavailable'));
+    assert.ok(sparseDetailHtml.includes('Subtotal unavailable'));
+    assert.ok(sparseDetailHtml.includes('Shipping unavailable'));
+    assert.ok(sparseDetailHtml.includes('Tax unavailable'));
+    assert.ok(sparseDetailHtml.includes('Total unavailable'));
+    assert.ok(!sparseDetailHtml.includes('Invalid Date'));
+    assert.ok(!sparseDetailHtml.includes('Placed Invalid Date'));
+    assert.ok(!sparseDetailHtml.includes('$0.00 USD'));
+
+    // Normalized slash/non-leap/invalid-offset dates and unnormalized invalid strings render Date unavailable
+    const normalizedInvalidDateOverviewHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'overview',
+        orders: [normalizedInvalidDatesOrder],
+      })
+    );
+    assert.ok(normalizedInvalidDateOverviewHtml.includes('Date unavailable'));
+    assert.ok(!normalizedInvalidDateOverviewHtml.includes('Mar 2'));
+    assert.ok(!normalizedInvalidDateOverviewHtml.includes('Invalid Date'));
+
+    const normalizedInvalidDateOrdersHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'orders',
+        orders: [normalizedInvalidDatesOrder],
+      })
+    );
+    assert.ok(normalizedInvalidDateOrdersHtml.includes('Date unavailable'));
+    assert.ok(!normalizedInvalidDateOrdersHtml.includes('Invalid Date'));
+
+    // Unnormalized slash/non-leap/invalid-time strings on processedAt and estimatedDeliveryAt render Date unavailable (never Invalid Date or rolled-over date)
+    const malformedEtaHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'order-detail',
+        selectedOrderId: 'raw-eta',
+        activeOrder: {
+          ...validMixedOrder,
+          id: 'raw-eta',
+          processedAt: '02/30/2026',
+          fulfillments: [
+            {
+              id: 'f-bad-eta-1',
+              status: 'OPEN',
+              estimatedDeliveryAt: '02/30/2026',
+              trackingInformation: [],
+            },
+            {
+              id: 'f-bad-eta-2',
+              status: 'OPEN',
+              estimatedDeliveryAt: '2025-02-29',
+              trackingInformation: [],
+            },
+            {
+              id: 'f-bad-eta-3',
+              status: 'OPEN',
+              estimatedDeliveryAt: '2026-08-20T25:00:00Z',
+              trackingInformation: [],
+            },
+          ],
+        },
+      })
+    );
+    assert.ok(malformedEtaHtml.includes('Date unavailable'));
+    assert.ok(malformedEtaHtml.includes('Est. delivery: Date unavailable'));
+    assert.ok(!malformedEtaHtml.includes('Invalid Date'));
+    assert.ok(!malformedEtaHtml.includes('Mar '));
+
+    // Legitimate quantity 0 and ZAR zero totals render accurately even when UI currency is USD
+    const validZeroDetailHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'order-detail',
+        selectedOrderId: validMixedOrder.id,
+        activeOrder: validMixedOrder,
+        currency: 'USD',
+      })
+    );
+    assert.ok(validZeroDetailHtml.includes('Qty: 0'), 'Legitimate quantity 0 must render as Qty: 0');
+    assert.ok(validZeroDetailHtml.includes(formatPrice(0, 'ZAR')));
+    assert.ok(!validZeroDetailHtml.includes('$0.00 USD'), 'ZAR order must not switch to UI USD currency');
+    assert.ok(!validZeroDetailHtml.includes('Quantity unavailable'));
+    assert.ok(!validZeroDetailHtml.includes('Price unavailable'));
+
+    const validLeapDetailHtml = renderToStaticMarkup(
+      React.createElement(CustomerDashboardAuthenticatedView, {
+        ...sharedViewProps,
+        activeTab: 'order-detail',
+        selectedOrderId: normalizedValidDatesOrder.id,
+        activeOrder: normalizedValidDatesOrder,
+      })
+    );
+    assert.ok(validLeapDetailHtml.includes('2024'));
+    assert.ok(validLeapDetailHtml.includes('Est. delivery:'));
+    assert.ok(!validLeapDetailHtml.includes('Date unavailable'));
+  });
 });
+
