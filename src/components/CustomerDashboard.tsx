@@ -37,6 +37,8 @@ import {
   type LogoutCustomerResult,
   createLogoutAttemptId,
   formatPrice,
+  parseOrderMoney,
+  parseOrderDate,
   SHOPIFY_CUSTOMER_ACCOUNT_URL,
   ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
 } from '../lib/shopify';
@@ -70,9 +72,22 @@ export function getOrderTrackingLinks(order: CustomerAccountOrder): OrderTrackin
   return links;
 }
 
+const RECOGNIZED_FULFILLED_STATUS = 'FULFILLED';
+const RECOGNIZED_NOT_FULLY_FULFILLED_STATUSES = new Set<string>([
+  'UNFULFILLED',
+  'PARTIALLY_FULFILLED',
+  'IN_PROGRESS',
+  'ON_HOLD',
+  'RESTOCKED',
+  'SCHEDULED',
+  'OPEN',
+  'PENDING_FULFILLMENT',
+]);
+
 /**
  * Filter currently loaded orders on the active page by search query and fulfillment status.
  * Search matches order number/name, item titles, variant titles, or courier tracking numbers/names.
+ * Unknown or missing fulfillment statuses never fall into the Fulfilled or Not fully fulfilled filters.
  */
 export function filterLoadedOrders(
   orders: CustomerAccountOrder[],
@@ -82,11 +97,18 @@ export function filterLoadedOrders(
   const normalizedQuery = searchQuery.trim().toLowerCase();
 
   return orders.filter((order) => {
-    const normalizedStatus = (order.fulfillmentStatus || '').trim().toUpperCase();
-    if (statusFilter === 'fulfilled' && normalizedStatus !== 'FULFILLED') {
+    const normalizedStatus =
+      typeof order.fulfillmentStatus === 'string'
+        ? order.fulfillmentStatus.trim().toUpperCase()
+        : '';
+
+    if (statusFilter === 'fulfilled' && normalizedStatus !== RECOGNIZED_FULFILLED_STATUS) {
       return false;
     }
-    if (statusFilter === 'unfulfilled' && normalizedStatus === 'FULFILLED') {
+    if (
+      statusFilter === 'unfulfilled' &&
+      !RECOGNIZED_NOT_FULLY_FULFILLED_STATUSES.has(normalizedStatus)
+    ) {
       return false;
     }
 
@@ -94,7 +116,9 @@ export function filterLoadedOrders(
 
     const matchesOrderName =
       (order.name || '').toLowerCase().includes(normalizedQuery) ||
-      (order.number !== undefined && order.number !== null && String(order.number).toLowerCase().includes(normalizedQuery));
+      (typeof order.number === 'number' &&
+        Number.isFinite(order.number) &&
+        String(order.number).toLowerCase().includes(normalizedQuery));
 
     if (matchesOrderName) return true;
 
@@ -116,18 +140,65 @@ export function filterLoadedOrders(
   });
 }
 
-function formatFulfillmentLabel(status: string): string {
-  return (status || 'UNKNOWN').replace(/_/g, ' ');
+function formatFulfillmentLabel(status: string | null | undefined): string {
+  if (typeof status !== 'string' || !status.trim()) {
+    return 'Fulfillment status unavailable';
+  }
+  return status.trim().toUpperCase().replace(/_/g, ' ');
 }
 
-function formatOrderDate(isoDate: string): string {
-  const date = new Date(isoDate);
-  if (Number.isNaN(date.getTime())) return isoDate;
+function getFulfillmentStatusClassName(status: string | null | undefined): string {
+  const normalized = typeof status === 'string' ? status.trim().toUpperCase() : '';
+  if (normalized === RECOGNIZED_FULFILLED_STATUS) {
+    return 'text-emerald-700';
+  }
+  if (RECOGNIZED_NOT_FULLY_FULFILLED_STATUSES.has(normalized)) {
+    return 'text-amber-700';
+  }
+  return 'text-[#64748b]';
+}
+
+function formatFinancialLabel(status: string | null | undefined): string {
+  if (typeof status !== 'string' || !status.trim()) {
+    return 'Payment status unavailable';
+  }
+  return status.trim().toUpperCase();
+}
+
+function formatOrderDate(isoDate: string | null | undefined): string {
+  const date = parseOrderDate(isoDate);
+  if (!date) return 'Date unavailable';
   return date.toLocaleDateString(undefined, {
     year: 'numeric',
     month: 'short',
     day: 'numeric',
   });
+}
+
+function formatOrderDateTime(isoDate: string | null | undefined): string {
+  const date = parseOrderDate(isoDate);
+  if (!date) return 'Date unavailable';
+  return `Placed ${date.toLocaleString(undefined, {
+    dateStyle: 'medium',
+    timeStyle: 'short',
+  })}`;
+}
+
+function isValidOrderQuantity(quantity: unknown): quantity is number {
+  return (
+    typeof quantity === 'number' &&
+    Number.isFinite(quantity) &&
+    Number.isInteger(quantity) &&
+    quantity >= 0 &&
+    !Object.is(quantity, -0)
+  );
+}
+
+function formatOrderMoneyOrUnavailable(
+  money: { amount?: string | number | null; currencyCode?: string | null } | null | undefined,
+  unavailableLabel: string
+): string {
+  return parseOrderMoney(money)?.formatted ?? unavailableLabel;
 }
 
 // ============================================================================
@@ -1491,10 +1562,10 @@ export function CustomerDashboardAuthenticatedView({
                     ) : orders.length > 0 ? (
                       <>
                         <p className="text-sm font-heading font-bold text-[#0f172a]">
-                          {orders[0].name} · {formatFulfillmentLabel(orders[0].fulfillmentStatus)}
+                          {orders[0].name || 'Order number unavailable'} · {formatFulfillmentLabel(orders[0].fulfillmentStatus)}
                         </p>
                         <p className="text-xs text-[#64748b] font-mono tabular-nums">
-                          {formatOrderDate(orders[0].processedAt)} · {orders[0].financialStatus}
+                          {formatOrderDate(orders[0].processedAt)} · {formatFinancialLabel(orders[0].financialStatus)}
                         </p>
                       </>
                     ) : (
@@ -1622,7 +1693,7 @@ export function CustomerDashboardAuthenticatedView({
                             <div className="space-y-1.5 min-w-0">
                               <div className="flex flex-wrap items-center gap-x-2.5 gap-y-1">
                                 <span className="text-sm font-mono font-bold text-[#0f172a] tabular-nums">
-                                  {order.name}
+                                  {order.name || 'Order number unavailable'}
                                 </span>
                                 <span className="text-xs text-[#94a3b8]">·</span>
                                 <span className="text-xs text-[#64748b] font-mono tabular-nums">
@@ -1630,23 +1701,21 @@ export function CustomerDashboardAuthenticatedView({
                                 </span>
                                 <span className="text-xs text-[#94a3b8]">·</span>
                                 <span className="text-xs font-mono font-semibold text-[#0f172a] tabular-nums">
-                                  {formatPrice(order.totalPrice.amount, order.totalPrice.currencyCode)}
+                                  {formatOrderMoneyOrUnavailable(order.totalPrice, 'Total unavailable')}
                                 </span>
                               </div>
 
                               <div className="flex flex-wrap items-center gap-x-3 gap-y-1 text-xs">
                                 <span
-                                  className={`font-mono font-semibold uppercase ${
-                                    order.fulfillmentStatus === 'FULFILLED'
-                                      ? 'text-emerald-700'
-                                      : 'text-amber-700'
-                                  }`}
+                                  className={`font-mono font-semibold uppercase ${getFulfillmentStatusClassName(
+                                    order.fulfillmentStatus
+                                  )}`}
                                 >
                                   {formatFulfillmentLabel(order.fulfillmentStatus)}
                                 </span>
                                 <span className="text-[#cbd5e1]">/</span>
                                 <span className="text-[#64748b] font-mono uppercase">
-                                  {order.financialStatus}
+                                  {formatFinancialLabel(order.financialStatus)}
                                 </span>
                                 {trackingLinks.length > 0 && (
                                   <>
@@ -1856,13 +1925,15 @@ export function CustomerDashboardAuthenticatedView({
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#e2e8f0] pb-3">
                                 <div className="flex flex-wrap items-center gap-2.5">
                                   <span className="text-sm font-heading font-extrabold text-[#0f172a] font-mono tabular-nums">
-                                    {order.name}
+                                    {order.name || 'Order number unavailable'}
                                   </span>
-                                  {typeof order.number === 'number' && !order.name.includes(String(order.number)) && (
-                                    <span className="text-xs font-mono text-[#64748b] tabular-nums">
-                                      #{order.number}
-                                    </span>
-                                  )}
+                                  {typeof order.number === 'number' &&
+                                    Number.isFinite(order.number) &&
+                                    (!order.name || !order.name.includes(String(order.number))) && (
+                                      <span className="text-xs font-mono text-[#64748b] tabular-nums">
+                                        #{order.number}
+                                      </span>
+                                    )}
                                   <span className="text-xs text-[#94a3b8]">·</span>
                                   <span className="text-xs text-[#64748b] font-mono tabular-nums">
                                     {formatOrderDate(order.processedAt)}
@@ -1871,33 +1942,31 @@ export function CustomerDashboardAuthenticatedView({
 
                                 <div className="flex flex-wrap items-center gap-3">
                                   <span
-                                    className={`text-xs font-mono font-semibold uppercase ${
-                                      order.fulfillmentStatus === 'FULFILLED'
-                                        ? 'text-emerald-700'
-                                        : 'text-amber-700'
-                                    }`}
+                                    className={`text-xs font-mono font-semibold uppercase ${getFulfillmentStatusClassName(
+                                      order.fulfillmentStatus
+                                    )}`}
                                   >
                                     {formatFulfillmentLabel(order.fulfillmentStatus)}
                                   </span>
                                   <span className="text-xs text-[#cbd5e1]">·</span>
                                   <span className="text-sm font-mono font-bold text-[#0f172a] tabular-nums">
-                                    {formatPrice(order.totalPrice.amount, order.totalPrice.currencyCode)}
+                                    {formatOrderMoneyOrUnavailable(order.totalPrice, 'Total unavailable')}
                                   </span>
                                 </div>
                               </div>
 
                               <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-4">
                                 <div className="flex items-center gap-3 min-w-0 overflow-x-auto py-0.5">
-                                  {order.lineItems.slice(0, 4).map((item) => (
+                                  {order.lineItems.slice(0, 4).map((item, idx) => (
                                     <div
-                                      key={item.id}
+                                      key={item.id || `thumb-${idx}`}
                                       className="w-12 h-12 rounded-lg bg-white border border-[#e2e8f0] overflow-hidden shrink-0 relative"
-                                      title={item.title}
+                                      title={item.title || 'Item title unavailable'}
                                     >
                                       {item.image?.url ? (
                                         <img
                                           src={item.image.url}
-                                          alt={item.image.altText || item.title}
+                                          alt={item.image.altText || item.title || 'Order item'}
                                           className="w-full h-full object-cover"
                                         />
                                       ) : (
@@ -1905,7 +1974,7 @@ export function CustomerDashboardAuthenticatedView({
                                           MERCH
                                         </div>
                                       )}
-                                      {item.quantity > 1 && (
+                                      {isValidOrderQuantity(item.quantity) && item.quantity > 1 && (
                                         <span className="absolute bottom-0 right-0 px-1 text-[9px] font-mono font-bold bg-[#0f172a] text-white rounded-tl tabular-nums">
                                           x{item.quantity}
                                         </span>
@@ -1914,13 +1983,18 @@ export function CustomerDashboardAuthenticatedView({
                                   ))}
                                   <div className="min-w-0">
                                     <p className="text-xs font-medium text-[#0f172a] truncate">
-                                      {order.lineItems[0]?.title || 'Order items'}
-                                      {order.lineItems.length > 1
-                                        ? ` + ${order.lineItems.length - 1} more`
-                                        : ''}
+                                      {order.lineItems.length === 0
+                                        ? 'No items listed'
+                                        : `${order.lineItems[0]?.title || 'Item title unavailable'}${
+                                            order.lineItems.length > 1
+                                              ? ` + ${order.lineItems.length - 1} more`
+                                              : ''
+                                          }`}
                                     </p>
                                     <p className="text-[11px] font-mono text-[#64748b] uppercase">
-                                      Payment: {order.financialStatus}
+                                      {order.financialStatus && order.financialStatus.trim()
+                                        ? `Payment: ${formatFinancialLabel(order.financialStatus)}`
+                                        : 'Payment status unavailable'}
                                     </p>
                                   </div>
                                 </div>
@@ -2023,34 +2097,34 @@ export function CustomerDashboardAuthenticatedView({
                       <div>
                         <div className="flex items-center gap-2.5">
                           <h2 className="text-xl font-heading font-extrabold tracking-tight text-[#0f172a]">
-                            Order {activeOrder.name}
+                            {activeOrder.name ? `Order ${activeOrder.name}` : 'Order number unavailable'}
                           </h2>
-                          <span className="text-xs font-mono text-[#64748b]">
-                            ID: {activeOrder.id.split('/').pop()}
-                          </span>
+                          {activeOrder.id && (
+                            <span className="text-xs font-mono text-[#64748b]">
+                              ID: {activeOrder.id.split('/').pop()}
+                            </span>
+                          )}
                         </div>
                         <p className="text-xs text-[#64748b] font-mono mt-1 tabular-nums">
-                          Placed{' '}
-                          {new Date(activeOrder.processedAt).toLocaleString(undefined, {
-                            dateStyle: 'medium',
-                            timeStyle: 'short',
-                          })}
+                          {formatOrderDateTime(activeOrder.processedAt)}
                         </p>
                       </div>
 
                       <div className="flex flex-wrap items-center gap-3 text-xs font-mono uppercase">
                         <span className="text-[#475569] font-semibold">
-                          Payment: {activeOrder.financialStatus}
+                          {activeOrder.financialStatus && activeOrder.financialStatus.trim()
+                            ? `Payment: ${formatFinancialLabel(activeOrder.financialStatus)}`
+                            : 'Payment status unavailable'}
                         </span>
                         <span className="text-[#cbd5e1]">/</span>
                         <span
-                          className={`font-semibold ${
-                            activeOrder.fulfillmentStatus === 'FULFILLED'
-                              ? 'text-emerald-700'
-                              : 'text-amber-700'
-                          }`}
+                          className={`font-semibold ${getFulfillmentStatusClassName(
+                            activeOrder.fulfillmentStatus
+                          )}`}
                         >
-                          Fulfillment: {formatFulfillmentLabel(activeOrder.fulfillmentStatus)}
+                          {activeOrder.fulfillmentStatus && activeOrder.fulfillmentStatus.trim()
+                            ? `Fulfillment: ${formatFulfillmentLabel(activeOrder.fulfillmentStatus)}`
+                            : 'Fulfillment status unavailable'}
                         </span>
                       </div>
                     </div>
@@ -2084,7 +2158,7 @@ export function CustomerDashboardAuthenticatedView({
                                   </span>
                                   <span className="text-[#cbd5e1]">·</span>
                                   <span className="font-semibold text-[#475569]">
-                                    {f.status}
+                                    {formatFulfillmentLabel(f.status)}
                                   </span>
                                   {f.latestShipmentStatus && (
                                     <>
@@ -2096,11 +2170,12 @@ export function CustomerDashboardAuthenticatedView({
                                   )}
                                 </div>
 
-                                {f.estimatedDeliveryAt && (
-                                  <span className="text-xs font-mono text-[#64748b] tabular-nums">
-                                    Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
-                                  </span>
-                                )}
+                                {typeof f.estimatedDeliveryAt === 'string' &&
+                                  f.estimatedDeliveryAt.trim().length > 0 && (
+                                    <span className="text-xs font-mono text-[#64748b] tabular-nums">
+                                      Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
+                                    </span>
+                                  )}
                               </div>
 
                               {f.trackingInformation && f.trackingInformation.length > 0 ? (
@@ -2155,68 +2230,97 @@ export function CustomerDashboardAuthenticatedView({
                       </h3>
 
                       <div className="divide-y divide-[#e2e8f0]">
-                        {activeOrder.lineItems.map((item) => (
-                          <div key={item.id} className="py-3 flex items-center justify-between gap-4">
-                            <div className="flex items-center gap-3 min-w-0">
-                              <div className="w-14 h-14 rounded-lg bg-[#f8fafc] border border-[#e2e8f0] overflow-hidden shrink-0">
-                                {item.image?.url ? (
-                                  <img
-                                    src={item.image.url}
-                                    alt={item.image.altText || item.title}
-                                    className="w-full h-full object-cover"
-                                  />
-                                ) : (
-                                  <div className="w-full h-full flex items-center justify-center text-[10px] text-[#64748b] font-mono">
-                                    MERCH
-                                  </div>
-                                )}
-                              </div>
-                              <div className="space-y-0.5 min-w-0">
-                                <p className="text-xs font-bold text-[#0f172a] truncate">{item.title}</p>
-                                {item.variantTitle && (
-                                  <p className="text-[11px] text-[#64748b] font-mono truncate">
-                                    Variant: {item.variantTitle}
+                        {activeOrder.lineItems.length === 0 ? (
+                          <p className="py-4 text-xs text-[#64748b]">
+                            No line items listed for this order.
+                          </p>
+                        ) : (
+                          activeOrder.lineItems.map((item, idx) => (
+                            <div
+                              key={item.id || `line-item-${idx}`}
+                              className="py-3 flex items-center justify-between gap-4"
+                            >
+                              <div className="flex items-center gap-3 min-w-0">
+                                <div className="w-14 h-14 rounded-lg bg-[#f8fafc] border border-[#e2e8f0] overflow-hidden shrink-0">
+                                  {item.image?.url ? (
+                                    <img
+                                      src={item.image.url}
+                                      alt={item.image.altText || item.title || 'Order item'}
+                                      className="w-full h-full object-cover"
+                                    />
+                                  ) : (
+                                    <div className="w-full h-full flex items-center justify-center text-[10px] text-[#64748b] font-mono">
+                                      MERCH
+                                    </div>
+                                  )}
+                                </div>
+                                <div className="space-y-0.5 min-w-0">
+                                  <p className="text-xs font-bold text-[#0f172a] truncate">
+                                    {item.title && item.title.trim()
+                                      ? item.title.trim()
+                                      : 'Item title unavailable'}
                                   </p>
-                                )}
-                                <p className="text-[11px] text-[#64748b] font-mono tabular-nums">
-                                  Qty: {item.quantity}
+                                  {item.variantTitle && (
+                                    <p className="text-[11px] text-[#64748b] font-mono truncate">
+                                      Variant: {item.variantTitle}
+                                    </p>
+                                  )}
+                                  <p className="text-[11px] text-[#64748b] font-mono tabular-nums">
+                                    {isValidOrderQuantity(item.quantity)
+                                      ? `Qty: ${item.quantity}`
+                                      : 'Quantity unavailable'}
+                                  </p>
+                                </div>
+                              </div>
+
+                              <div className="text-right shrink-0">
+                                <p className="text-xs font-bold font-mono text-[#0f172a] tabular-nums">
+                                  {formatOrderMoneyOrUnavailable(item.price, 'Price unavailable')}
                                 </p>
                               </div>
                             </div>
-
-                            <div className="text-right shrink-0">
-                              <p className="text-xs font-bold font-mono text-[#0f172a] tabular-nums">
-                                {item.price ? formatPrice(item.price.amount, item.price.currencyCode) : '—'}
-                              </p>
-                            </div>
-                          </div>
-                        ))}
+                          ))
+                        )}
                       </div>
                     </div>
 
                     {/* Financial Summary */}
                     <div className="bg-[#f8fafc] border border-[#e2e8f0] rounded-xl p-5 space-y-2 max-w-sm ml-auto text-xs font-mono tabular-nums">
-                      {activeOrder.subtotal && (
+                      {activeOrder.subtotal !== undefined && (
                         <div className="flex justify-between text-[#64748b]">
                           <span>Subtotal</span>
-                          <span>{formatPrice(activeOrder.subtotal.amount, activeOrder.subtotal.currencyCode)}</span>
+                          <span>
+                            {formatOrderMoneyOrUnavailable(
+                              activeOrder.subtotal,
+                              'Subtotal unavailable'
+                            )}
+                          </span>
                         </div>
                       )}
-                      {activeOrder.totalShipping && (
+                      {activeOrder.totalShipping !== undefined && (
                         <div className="flex justify-between text-[#64748b]">
                           <span>Shipping</span>
-                          <span>{formatPrice(activeOrder.totalShipping.amount, activeOrder.totalShipping.currencyCode)}</span>
+                          <span>
+                            {formatOrderMoneyOrUnavailable(
+                              activeOrder.totalShipping,
+                              'Shipping unavailable'
+                            )}
+                          </span>
                         </div>
                       )}
-                      {activeOrder.totalTax && (
+                      {activeOrder.totalTax !== undefined && (
                         <div className="flex justify-between text-[#64748b]">
                           <span>Tax</span>
-                          <span>{formatPrice(activeOrder.totalTax.amount, activeOrder.totalTax.currencyCode)}</span>
+                          <span>
+                            {formatOrderMoneyOrUnavailable(activeOrder.totalTax, 'Tax unavailable')}
+                          </span>
                         </div>
                       )}
                       <div className="pt-2 border-t border-[#e2e8f0] flex justify-between font-bold text-sm text-[#0f172a]">
                         <span>Total</span>
-                        <span>{formatPrice(activeOrder.totalPrice.amount, activeOrder.totalPrice.currencyCode)}</span>
+                        <span>
+                          {formatOrderMoneyOrUnavailable(activeOrder.totalPrice, 'Total unavailable')}
+                        </span>
                       </div>
                     </div>
                   </div>
