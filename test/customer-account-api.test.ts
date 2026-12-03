@@ -50,7 +50,10 @@ import {
 } from '../api/auth.js';
 process.env.NODE_ENV = 'test';
 import authHandler from '../api/auth.js';
-import customerHandler, { CUSTOMER_GRAPHQL_QUERIES } from '../api/customer.js';
+import customerHandler, {
+  CUSTOMER_GRAPHQL_QUERIES,
+  selectStrictCustomerOrder,
+} from '../api/customer.js';
 import webhookHandler, {
   verifyShopifyWebhookHmac,
   processAtomicCatalogueWebhook,
@@ -121,6 +124,8 @@ import {
   resolveSignedOutAuthErrorMessage,
   filterLoadedOrders,
   getOrderTrackingLinks,
+  resolveLoadedOrderMatch,
+  buildOrderDetailPath,
   type ControllerRefObject,
   type CustomerDashboardAuthenticatedViewProps,
   type DashboardApiDependencies,
@@ -128,6 +133,7 @@ import {
   type DashboardLogoutFailureState,
   type DashboardTab,
 } from '../src/components/CustomerDashboard';
+import { parseUrlRoute, bindBrowserPopState } from '../src/lib/routes';
 import { renderToStaticMarkup } from 'react-dom/server';
 
 function createMockReqRes(options: {
@@ -9465,6 +9471,738 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
       restoreEnv('SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID', prevClientId);
     }
   });
+
+  // --------------------------------------------------------------------------
+  // TEST 22: Pass 3 Strict Order Matching, Ambiguity, Route Parsing & Links
+  // --------------------------------------------------------------------------
+  await t.test('22. Strict tiered order matching, ambiguity rejection, safe route parsing, and encoded order links', async () => {
+    const makeOrderFixture = (overrides: Partial<any> = {}) => ({
+      id: 'gid://shopify/Order/1001',
+      name: '#1001',
+      number: 1001,
+      processedAt: '2026-08-01T10:00:00Z',
+      financialStatus: 'PAID',
+      fulfillmentStatus: 'FULFILLED',
+      totalPrice: { amount: '120.00', currencyCode: 'ZAR' },
+      lineItemsCompleteness: 'complete',
+      fulfillmentsCompleteness: 'complete',
+      lineItems: [],
+      fulfillments: [],
+      ...overrides,
+    });
+
+    // 1. Separate priority tiers: exact ID beats earlier name; exact name beats number; missing number never matches "undefined"/"null"
+    {
+      const orders = [
+        makeOrderFixture({ id: 'gid://shopify/Order/1', name: '1089', number: 1001 }),
+        makeOrderFixture({ id: '1089', name: '#SN-1089', number: 1089 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/2', name: '#MISSING-NUM', number: undefined }),
+        makeOrderFixture({ id: 'gid://shopify/Order/3', name: '#NULL-NUM', number: null }),
+        makeOrderFixture({ id: 'gid://shopify/Order/0', name: '#ZERO', number: 0 }),
+      ];
+
+      // Exact ID on later entry beats earlier name match
+      const idMatch = resolveLoadedOrderMatch(orders as any, '1089');
+      assert.equal(idMatch.status, 'matched');
+      if (idMatch.status === 'matched') {
+        assert.equal(idMatch.order.id, '1089');
+        assert.equal(idMatch.matchedBy, 'id');
+      }
+
+      // Exact name beats numeric number when no ID matches
+      const ordersNameVsNum = [
+        makeOrderFixture({ id: 'gid://shopify/Order/11', name: '2050', number: 11 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/12', name: '#2050', number: 2050 }),
+      ];
+      const nameMatch = resolveLoadedOrderMatch(ordersNameVsNum as any, '2050');
+      assert.equal(nameMatch.status, 'matched');
+      if (nameMatch.status === 'matched') {
+        assert.equal(nameMatch.order.id, 'gid://shopify/Order/11');
+        assert.equal(nameMatch.matchedBy, 'name');
+      }
+
+      // Exact numeric match works for non-negative safe integers including 0
+      const zeroMatch = resolveLoadedOrderMatch(orders as any, '0');
+      assert.equal(zeroMatch.status, 'matched');
+      if (zeroMatch.status === 'matched') {
+        assert.equal(zeroMatch.order.id, 'gid://shopify/Order/0');
+        assert.equal(zeroMatch.matchedBy, 'number');
+      }
+
+      // Missing numbers do NOT match "undefined" or "null"
+      assert.equal(resolveLoadedOrderMatch(orders as any, 'undefined').status, 'not_found');
+      assert.equal(resolveLoadedOrderMatch(orders as any, 'null').status, 'not_found');
+
+      // Non-decimal tokens or invalid source numbers do NOT match Tier 3
+      assert.equal(resolveLoadedOrderMatch(orders as any, '1e3').status, 'not_found');
+      assert.equal(resolveLoadedOrderMatch(orders as any, '-1089').status, 'not_found');
+      assert.equal(resolveLoadedOrderMatch(orders as any, '9007199254740993').status, 'not_found');
+      assert.equal(
+        resolveLoadedOrderMatch(
+          [makeOrderFixture({ id: 'gid://shopify/Order/badnum', name: '#BADNUM', number: '1089' as any })] as any,
+          '1089'
+        ).status,
+        'not_found'
+      );
+    }
+
+    // 2. Digit-stripping inputs & wrong resource-type GIDs do NOT match unrelated orders, while exact order names match under Tier 2
+    {
+      const standardOrders = [
+        makeOrderFixture({ id: 'gid://shopify/Order/1089', name: '#SN-1089', number: 1089 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/26', name: '#26', number: 26 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/2026', name: '#2026', number: 2026 }),
+      ];
+
+      assert.equal(resolveLoadedOrderMatch(standardOrders as any, '#OTHER-1089').status, 'not_found');
+      assert.equal(resolveLoadedOrderMatch(standardOrders as any, 'v2-026').status, 'not_found');
+      assert.equal(resolveLoadedOrderMatch(standardOrders as any, 'gid://shopify/DraftOrder/1089').status, 'not_found');
+
+      assert.equal(selectStrictCustomerOrder(standardOrders, '#OTHER-1089').status, 'not_found');
+      assert.equal(selectStrictCustomerOrder(standardOrders, 'v2-026').status, 'not_found');
+      assert.equal(selectStrictCustomerOrder(standardOrders, 'gid://shopify/DraftOrder/1089').status, 'not_found');
+
+      // Exact returned order names matching those strings ARE matched via Tier 2
+      const literalNameOrders = [
+        ...standardOrders,
+        makeOrderFixture({ id: 'gid://shopify/Order/501', name: '#OTHER-1089', number: 501 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/502', name: 'v2-026', number: 502 }),
+      ];
+      const otherMatch = resolveLoadedOrderMatch(literalNameOrders as any, '#OTHER-1089');
+      assert.equal(otherMatch.status, 'matched');
+      if (otherMatch.status === 'matched') {
+        assert.equal(otherMatch.order.id, 'gid://shopify/Order/501');
+        assert.equal(otherMatch.matchedBy, 'name');
+      }
+      const v2Match = resolveLoadedOrderMatch(literalNameOrders as any, 'v2-026');
+      assert.equal(v2Match.status, 'matched');
+      if (v2Match.status === 'matched') {
+        assert.equal(v2Match.order.id, 'gid://shopify/Order/502');
+        assert.equal(v2Match.matchedBy, 'name');
+      }
+    }
+
+    // 3. Ambiguity rejection within each tier (ID, name, number)
+    {
+      const dupIds = [
+        makeOrderFixture({ id: 'dup-id', name: '#A', number: 1 }),
+        makeOrderFixture({ id: 'dup-id', name: '#B', number: 2 }),
+      ];
+      assert.deepEqual(resolveLoadedOrderMatch(dupIds as any, 'dup-id'), {
+        status: 'ambiguous',
+        matchedBy: 'id',
+      });
+
+      const dupNames = [
+        makeOrderFixture({ id: 'gid://shopify/Order/1', name: '#1089', number: 1089 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/2', name: '#1089', number: 1090 }),
+      ];
+      assert.deepEqual(resolveLoadedOrderMatch(dupNames as any, '#1089'), {
+        status: 'ambiguous',
+        matchedBy: 'name',
+      });
+
+      const dupNumbers = [
+        makeOrderFixture({ id: 'gid://shopify/Order/1', name: '#1089-A', number: 1089 }),
+        makeOrderFixture({ id: 'gid://shopify/Order/2', name: '#1089-B', number: 1089 }),
+      ];
+      assert.deepEqual(resolveLoadedOrderMatch(dupNumbers as any, '1089'), {
+        status: 'ambiguous',
+        matchedBy: 'number',
+      });
+    }
+
+    // 4. Real backend customerHandler action=order lookup tests (cross-page priority, ambiguity, wrong GID, bounded disclosure)
+    const prevCustomEnabled = process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+    const prevTestingEnabled = process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED;
+    const prevClientId = process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID;
+    const prevDiscoveryStore = (globalThis as any).__SHOPIFY_DISCOVERY_CACHE__;
+    const originalFetch = globalThis.fetch;
+
+    const restoreEnv = (key: string, value: string | undefined) => {
+      if (value === undefined) {
+        delete process.env[key];
+      } else {
+        process.env[key] = value;
+      }
+    };
+
+    try {
+      process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS = 'true';
+      process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'false';
+      process.env.SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID = 'shp_client_test_pass3';
+      setCachedDiscoveryForTest({
+        authorization_endpoint: 'https://shopify.com/auth',
+        token_endpoint: 'https://shopify.com/token',
+        end_session_endpoint: 'https://shopify.com/logout',
+        issuer: 'https://shopify.com',
+        jwks_uri: 'https://shopify.com/jwks',
+        graphql_endpoint: 'https://shopify.com/account/customer/api/2026-04/graphql',
+      } as any);
+
+      const memStore = new InMemorySessionStore();
+      setSessionStoreForTest(memStore);
+      const sessionId = crypto.randomBytes(32).toString('hex');
+      await memStore.set(
+        sessionId,
+        {
+          id: sessionId,
+          accessToken: 'shcat_pass3_token',
+          refreshToken: 'refresh_pass3',
+          expiresAt: Date.now() + 3600_000,
+          sessionExpiresAt: Date.now() + 86400_000,
+          createdAt: Date.now(),
+          updatedAt: Date.now(),
+          customerId: 'gid://shopify/Customer/333',
+        } as any,
+        3600
+      );
+      const sessionCookieHeader = `${AUTH_COOKIE_NAME}=${sessionId}`;
+
+      // 4a. Earlier page name match does NOT override later page exact ID match; digit stripping and wrong GID rejected
+      {
+        let pagesFetched = 0;
+        globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body || '{}'));
+          if (body.query?.includes('customer')) {
+            pagesFetched++;
+            if (!body.variables?.after) {
+              return new Response(
+                JSON.stringify({
+                  data: {
+                    customer: {
+                      orders: {
+                        pageInfo: { hasNextPage: true, endCursor: 'cur-p2' },
+                        edges: [
+                          {
+                            node: {
+                              id: 'gid://shopify/Order/1',
+                              name: '1089',
+                              number: 1001,
+                              processedAt: '2026-08-01T10:00:00Z',
+                              lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                              fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                            },
+                          },
+                        ],
+                      },
+                    },
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                data: {
+                  customer: {
+                    orders: {
+                      pageInfo: { hasNextPage: false, endCursor: null },
+                      edges: [
+                        {
+                          node: {
+                            id: '1089',
+                            name: '#1089',
+                            number: 1089,
+                            processedAt: '2026-08-02T10:00:00Z',
+                            lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                            fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(JSON.stringify({}), { status: 500 });
+        };
+
+        const exactIdWins = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=order&id=1089',
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(exactIdWins.req, exactIdWins.res);
+        assert.equal(exactIdWins.res.statusCode, 200);
+        const exactJson = JSON.parse(exactIdWins.res.data);
+        assert.equal(exactJson.order.id, '1089');
+        assert.equal(pagesFetched, 2);
+        assert.equal(exactJson.incompleteResults, false);
+        assert.deepEqual(exactJson.lookupScope, {
+          matchedBy: 'id',
+          searchedOrderCount: 2,
+          pagesSearched: 2,
+          maxPages: 5,
+          hasMorePages: false,
+          unknownCompleteness: false,
+          hadMalformedRecords: false,
+          uniquenessScope: 'complete_account_orders',
+          scopeNote: 'Matched by id across all 2 loaded customer orders in this bounded search.',
+        });
+
+        const wrongGid = createMockReqRes({
+          method: 'GET',
+          url: `/api/customer?action=order&id=${encodeURIComponent('gid://shopify/DraftOrder/1089')}`,
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(wrongGid.req, wrongGid.res);
+        assert.equal(wrongGid.res.statusCode, 404);
+        assert.equal(JSON.parse(wrongGid.res.data).error, 'ORDER_NOT_FOUND');
+
+        const stripped = createMockReqRes({
+          method: 'GET',
+          url: `/api/customer?action=order&id=${encodeURIComponent('#OTHER-1089')}`,
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(stripped.req, stripped.res);
+        assert.equal(stripped.res.statusCode, 404);
+        assert.equal(JSON.parse(stripped.res.data).error, 'ORDER_NOT_FOUND');
+      }
+
+      // 4b. Duplicate candidates across pages return 409 AMBIGUOUS_ORDER_IDENTIFIER
+      {
+        globalThis.fetch = async (_input: RequestInfo | URL, init?: RequestInit) => {
+          const body = JSON.parse(String(init?.body || '{}'));
+          if (!body.variables?.after) {
+            return new Response(
+              JSON.stringify({
+                data: {
+                  customer: {
+                    orders: {
+                      pageInfo: { hasNextPage: true, endCursor: 'cur-dup' },
+                      edges: [
+                        {
+                          node: {
+                            id: 'gid://shopify/Order/701',
+                            name: '#1089',
+                            number: 1089,
+                            lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                            fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                          },
+                        },
+                      ],
+                    },
+                  },
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }
+          return new Response(
+            JSON.stringify({
+              data: {
+                customer: {
+                  orders: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    edges: [
+                      {
+                        node: {
+                          id: 'gid://shopify/Order/702',
+                          name: '#1089',
+                          number: 1090,
+                          lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                          fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        };
+
+        const dupReq = createMockReqRes({
+          method: 'GET',
+          url: `/api/customer?action=order&id=${encodeURIComponent('#1089')}`,
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(dupReq.req, dupReq.res);
+        assert.equal(dupReq.res.statusCode, 409);
+        const dupJson = JSON.parse(dupReq.res.data);
+        assert.equal(dupJson.error, 'AMBIGUOUS_ORDER_IDENTIFIER');
+        assert.equal(dupJson.incompleteResults, false);
+        assert.equal(dupJson.lookupScope.matchedBy, 'name');
+        assert.equal(dupJson.lookupScope.searchedOrderCount, 2);
+      }
+
+      // 4c. Bounded lookup reaching MAX_PAGES=5 with hasNextPage=true discloses bounded limitation honestly
+      {
+        let pageCount = 0;
+        globalThis.fetch = async () => {
+          pageCount++;
+          return new Response(
+            JSON.stringify({
+              data: {
+                customer: {
+                  orders: {
+                    pageInfo: { hasNextPage: true, endCursor: `cur-${pageCount}` },
+                    edges: [
+                      {
+                        node: {
+                          id: `gid://shopify/Order/80${pageCount}`,
+                          name: `#80${pageCount}`,
+                          number: 800 + pageCount,
+                          lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                          fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        };
+
+        const boundedReq = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=order&id=99999',
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(boundedReq.req, boundedReq.res);
+        assert.equal(pageCount, 5);
+        assert.equal(boundedReq.res.statusCode, 404);
+        const boundedJson = JSON.parse(boundedReq.res.data);
+        assert.equal(boundedJson.error, 'ORDER_NOT_FOUND');
+        assert.equal(boundedJson.incompleteResults, true);
+        assert.ok(boundedJson.message.includes('additional orders exist'));
+        assert.equal(boundedJson.lookupScope.matchedBy, null);
+        assert.equal(boundedJson.lookupScope.searchedOrderCount, 5);
+        assert.equal(boundedJson.lookupScope.hasMorePages, true);
+      }
+
+      // 4d. Matched name/number when more pages remain beyond MAX_PAGES=5 reports incompleteResults: true and subset-only uniqueness
+      {
+        let pageCount = 0;
+        globalThis.fetch = async () => {
+          pageCount++;
+          return new Response(
+            JSON.stringify({
+              data: {
+                customer: {
+                  orders: {
+                    pageInfo: { hasNextPage: true, endCursor: `cur-more-${pageCount}` },
+                    edges: [
+                      {
+                        node: {
+                          id: `gid://shopify/Order/90${pageCount}`,
+                          name: pageCount === 1 ? '#SN-901' : `#SN-90${pageCount}`,
+                          number: 900 + pageCount,
+                          lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                          fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+        };
+
+        const nameMorePagesReq = createMockReqRes({
+          method: 'GET',
+          url: `/api/customer?action=order&id=${encodeURIComponent('#SN-901')}`,
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(nameMorePagesReq.req, nameMorePagesReq.res);
+        assert.equal(pageCount, 5);
+        assert.equal(nameMorePagesReq.res.statusCode, 200);
+        const nameMoreJson = JSON.parse(nameMorePagesReq.res.data);
+        assert.equal(nameMoreJson.order.id, 'gid://shopify/Order/901');
+        assert.equal(nameMoreJson.incompleteResults, true);
+        assert.equal(nameMoreJson.lookupScope.matchedBy, 'name');
+        assert.equal(nameMoreJson.lookupScope.searchedOrderCount, 5);
+        assert.equal(nameMoreJson.lookupScope.hasMorePages, true);
+        assert.equal(nameMoreJson.lookupScope.unknownCompleteness, false);
+        assert.equal(nameMoreJson.lookupScope.hadMalformedRecords, false);
+        assert.equal(nameMoreJson.lookupScope.uniquenessScope, 'searched_subset_only');
+        assert.ok(nameMoreJson.lookupScope.scopeNote.includes('uniqueness was established only within the searched subset'));
+      }
+
+      // 4e. Matched number when pagination metadata is missing reports incompleteResults: true and subset-only uniqueness
+      {
+        globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({
+              data: {
+                customer: {
+                  orders: {
+                    pageInfo: null,
+                    edges: [
+                      {
+                        node: {
+                          id: 'gid://shopify/Order/950',
+                          name: '#950',
+                          number: 950,
+                          lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                          fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+
+        const missingMetaReq = createMockReqRes({
+          method: 'GET',
+          url: '/api/customer?action=order&id=950',
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(missingMetaReq.req, missingMetaReq.res);
+        assert.equal(missingMetaReq.res.statusCode, 200);
+        const missingMetaJson = JSON.parse(missingMetaReq.res.data);
+        assert.equal(missingMetaJson.order.id, 'gid://shopify/Order/950');
+        assert.equal(missingMetaJson.incompleteResults, true);
+        assert.equal(missingMetaJson.lookupScope.matchedBy, 'number');
+        assert.equal(missingMetaJson.lookupScope.searchedOrderCount, 1);
+        assert.equal(missingMetaJson.lookupScope.unknownCompleteness, true);
+        assert.equal(missingMetaJson.lookupScope.uniquenessScope, 'searched_subset_only');
+        assert.ok(missingMetaJson.lookupScope.scopeNote.includes('uniqueness was established only within the searched subset'));
+      }
+
+      // 4f. Matched name when malformed records were skipped reports incompleteResults: true and subset-only uniqueness
+      {
+        globalThis.fetch = async () =>
+          new Response(
+            JSON.stringify({
+              data: {
+                customer: {
+                  orders: {
+                    pageInfo: { hasNextPage: false, endCursor: null },
+                    edges: [
+                      null,
+                      { node: null },
+                      {
+                        node: {
+                          id: 'gid://shopify/Order/960',
+                          name: '#960',
+                          number: 960,
+                          lineItems: { pageInfo: { hasNextPage: false }, edges: [] },
+                          fulfillments: { pageInfo: { hasNextPage: false }, edges: [] },
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            }),
+            { status: 200, headers: { 'Content-Type': 'application/json' } }
+          );
+
+        const malformedSkipReq = createMockReqRes({
+          method: 'GET',
+          url: `/api/customer?action=order&id=${encodeURIComponent('#960')}`,
+          headers: { cookie: sessionCookieHeader },
+        });
+        await customerHandler(malformedSkipReq.req, malformedSkipReq.res);
+        assert.equal(malformedSkipReq.res.statusCode, 200);
+        const malformedJson = JSON.parse(malformedSkipReq.res.data);
+        assert.equal(malformedJson.order.id, 'gid://shopify/Order/960');
+        assert.equal(malformedJson.incompleteResults, true);
+        assert.equal(malformedJson.lookupScope.matchedBy, 'name');
+        assert.equal(malformedJson.lookupScope.searchedOrderCount, 1);
+        assert.equal(malformedJson.lookupScope.hadMalformedRecords, true);
+        assert.equal(malformedJson.lookupScope.hasMorePages, false);
+        assert.equal(malformedJson.lookupScope.uniquenessScope, 'searched_subset_only');
+        assert.ok(malformedJson.lookupScope.scopeNote.includes('uniqueness was established only within the searched subset'));
+        assert.equal(JSON.stringify(malformedJson.lookupScope).includes('shcat_'), false);
+        assert.equal(JSON.stringify(malformedJson.lookupScope).includes('cur-'), false);
+      }
+
+      // 5. Route building, whole-route parsing, single decodeURIComponent, malformed encodings, prefix collisions, and popstate
+      {
+        const gid = 'gid://shopify/Order/1089';
+        const orderName = '#SN-1089';
+
+        const encodedGidPath = buildOrderDetailPath(gid);
+        assert.equal(encodedGidPath, '/account/orders/gid%3A%2F%2Fshopify%2FOrder%2F1089');
+        assert.deepEqual(parseUrlRoute(encodedGidPath), {
+          view: 'account',
+          accountSection: 'order-detail',
+          orderId: gid,
+        });
+
+        const encodedNamePath = buildOrderDetailPath(orderName);
+        assert.equal(encodedNamePath, '/account/orders/%23SN-1089');
+        assert.deepEqual(parseUrlRoute(encodedNamePath), {
+          view: 'account',
+          accountSection: 'order-detail',
+          orderId: orderName,
+        });
+
+        // Double-encoded path decodes ONCE (%25231089 -> %231089, NOT #1089)
+        assert.deepEqual(parseUrlRoute('/account/orders/%25231089'), {
+          view: 'account',
+          accountSection: 'order-detail',
+          orderId: '%231089',
+        });
+
+        // Malformed percent encoding never throws and never selects an order
+        assert.doesNotThrow(() => parseUrlRoute('/account/orders/%E0%A4%A'));
+        assert.equal(parseUrlRoute('/account/orders/%E0%A4%A').orderId, undefined);
+        assert.doesNotThrow(() => parseUrlRoute('/account/orders/%ZZ'));
+        assert.equal(parseUrlRoute('/account/orders/%ZZ').orderId, undefined);
+
+        // Raw extra segments / unencoded slashes do NOT truncate gid:// or select 1001
+        assert.equal(parseUrlRoute('/account/orders/1001/extra').orderId, undefined);
+        assert.equal(parseUrlRoute('/account/orders/1001/extra').view, 'home');
+        assert.equal(parseUrlRoute('/account/orders/gid://shopify/Order/1001').orderId, undefined);
+        assert.equal(parseUrlRoute('/account/orders/gid://shopify/Order/1001').view, 'home');
+
+        // Prefix collisions rejected cleanly
+        assert.deepEqual(parseUrlRoute('/account/orders-extra'), { view: 'home' });
+        assert.deepEqual(parseUrlRoute('/account/unknown'), { view: 'home' });
+        assert.deepEqual(parseUrlRoute('/account/profile-fake'), { view: 'home' });
+        assert.deepEqual(parseUrlRoute('/products/classic-tee/extra'), { view: 'home' });
+        assert.deepEqual(parseUrlRoute('/collections/drop-26/extra'), { view: 'home' });
+        assert.deepEqual(parseUrlRoute('/gallery-fake'), { view: 'home' });
+
+        // Existing valid routes preserved
+        assert.deepEqual(parseUrlRoute('/account'), { view: 'account', accountSection: 'overview' });
+        assert.deepEqual(parseUrlRoute('/account/orders'), { view: 'account', accountSection: 'orders' });
+        assert.deepEqual(parseUrlRoute('/account/saved'), { view: 'account', accountSection: 'saved' });
+        assert.deepEqual(parseUrlRoute('/account/profile'), { view: 'account', accountSection: 'profile' });
+        assert.deepEqual(parseUrlRoute('/products/classic-tee'), { view: 'product', handle: 'classic-tee' });
+        assert.deepEqual(parseUrlRoute('/collections/drop-26'), { view: 'collection', handle: 'drop-26' });
+        assert.deepEqual(parseUrlRoute('/gallery'), { view: 'gallery' });
+        assert.deepEqual(parseUrlRoute('/lookbook'), { view: 'gallery' });
+
+        // Browser Back/Forward (popstate) updates route state & cleans up listener
+        const popListeners = new Set<() => void>();
+        const mockWin = {
+          location: { pathname: encodedGidPath } as Location,
+          addEventListener: (ev: string, fn: () => void) => {
+            if (ev === 'popstate') popListeners.add(fn);
+          },
+          removeEventListener: (ev: string, fn: () => void) => {
+            if (ev === 'popstate') popListeners.delete(fn);
+          },
+        };
+        const observedRoutes: ReturnType<typeof parseUrlRoute>[] = [];
+        const unbindPop = bindBrowserPopState((r) => observedRoutes.push(r), mockWin);
+        for (const fn of popListeners) fn();
+        mockWin.location = { pathname: '/account/orders' } as Location;
+        for (const fn of popListeners) fn();
+        unbindPop();
+        assert.equal(popListeners.size, 0);
+        assert.deepEqual(observedRoutes, [
+          { view: 'account', accountSection: 'order-detail', orderId: gid },
+          { view: 'account', accountSection: 'orders' },
+        ]);
+      }
+
+      // 6. Rendered order links use encodeURIComponent; not-found & ambiguity views never fall back to first order
+      {
+        const sampleOrder = makeOrderFixture({ id: 'gid://shopify/Order/1089', name: '#SN-1089', number: 1089 });
+        const baseProps: CustomerDashboardAuthenticatedViewProps = {
+          activeTab: 'orders',
+          selectedOrderId: null,
+          customerDisplayName: 'Test User',
+          customerEmail: 'test@example.com',
+          profile: {
+            id: 'gid://shopify/Customer/77',
+            firstName: 'Test',
+            lastName: 'User',
+            displayName: 'Test User',
+            emailAddress: { emailAddress: 'test@example.com' },
+            addresses: [],
+          },
+          orders: [sampleOrder as any],
+          activeOrder: null,
+          isOrderSelectionAmbiguous: false,
+          isDataLoading: false,
+          isPaginating: false,
+          hasAttemptedOrdersLoad: true,
+          ordersCompleteness: 'complete',
+          isOrdersDataStale: false,
+          dataError: null,
+          isLoggingOut: false,
+          hasNextPage: false,
+          hasPrevPage: false,
+          startCursor: null,
+          endCursor: null,
+          orderSearch: '',
+          orderStatusFilter: 'all',
+          hostedUrl: HOSTED_ACCOUNT_FALLBACK_URL,
+          currency: 'ZAR',
+          savedItems: [],
+          isSavedItemsDisabled: false,
+          onSelectTab: () => {},
+          onSelectOrder: () => {},
+          onClearSelectedOrder: () => {},
+          onOrderSearchChange: () => {},
+          onOrderStatusFilterChange: () => {},
+          onResetOrderFilters: () => {},
+          onRefreshDashboard: () => {},
+          onLoadOrdersPage: () => {},
+          onNavigateHome: () => {},
+          onLogout: () => {},
+        };
+
+        const ordersLinkHtml = renderToStaticMarkup(
+          React.createElement(CustomerDashboardAuthenticatedView, baseProps)
+        );
+        assert.ok(
+          ordersLinkHtml.includes('href="/account/orders/gid%3A%2F%2Fshopify%2FOrder%2F1089"'),
+          'Orders list View details link must encode GID as one path segment'
+        );
+
+        const overviewLinkHtml = renderToStaticMarkup(
+          React.createElement(CustomerDashboardAuthenticatedView, {
+            ...baseProps,
+            activeTab: 'overview',
+          })
+        );
+        assert.ok(
+          overviewLinkHtml.includes('href="/account/orders/gid%3A%2F%2Fshopify%2FOrder%2F1089"'),
+          'Overview Details & tracking link must encode GID as one path segment'
+        );
+
+        const notFoundHtml = renderToStaticMarkup(
+          React.createElement(CustomerDashboardAuthenticatedView, {
+            ...baseProps,
+            activeTab: 'order-detail',
+            selectedOrderId: '#OTHER-1089',
+            activeOrder: null,
+            isOrderSelectionAmbiguous: false,
+          })
+        );
+        assert.ok(notFoundHtml.includes('Order not found in the loaded orders'));
+        assert.ok(!notFoundHtml.includes('#SN-1089'), 'Must not fall back to rendering first order');
+
+        const ambiguousHtml = renderToStaticMarkup(
+          React.createElement(CustomerDashboardAuthenticatedView, {
+            ...baseProps,
+            activeTab: 'order-detail',
+            selectedOrderId: '1089',
+            activeOrder: null,
+            isOrderSelectionAmbiguous: true,
+          })
+        );
+        assert.ok(ambiguousHtml.includes('Multiple matching orders found'));
+        assert.ok(!ambiguousHtml.includes('#SN-1089'), 'Ambiguous match must not render an arbitrary order');
+      }
+    } finally {
+      globalThis.fetch = originalFetch;
+      setSessionStoreForTest(null as any);
+      setCachedDiscoveryForTest(prevDiscoveryStore);
+      restoreEnv('ENABLE_CUSTOM_CUSTOMER_ACCOUNTS', prevCustomEnabled);
+      restoreEnv('CUSTOMER_ACCOUNT_TESTING_ENABLED', prevTestingEnabled);
+      restoreEnv('SHOPIFY_CUSTOMER_ACCOUNT_CLIENT_ID', prevClientId);
+    }
+  });
 });
+
 
 
