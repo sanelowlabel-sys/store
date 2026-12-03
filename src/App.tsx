@@ -14,6 +14,12 @@ import { FaqModal } from './components/FaqModal';
 import { TrackOrderModal } from './components/TrackOrderModal';
 import { CustomerPortalModal } from './components/CustomerPortalModal';
 import { CustomerDashboard } from './components/CustomerDashboard';
+import {
+  type RouteState,
+  parseUrlRoute,
+  bindBrowserPopState,
+  buildOrderDetailPath,
+} from './lib/routes';
 import { GalleryPage } from './components/GalleryPage';
 import { MerchLoader, MerchProductSkeleton } from './components/MerchLoader';
 import { ShopifySetupBanner } from './components/ShopifySetupBanner';
@@ -101,6 +107,10 @@ export {
   TabReturnTracker,
   bindBrowserSessionSync,
   broadcastCrossTabSessionInvalidation,
+  type RouteState,
+  parseUrlRoute,
+  bindBrowserPopState,
+  buildOrderDetailPath,
 };
 
 import {
@@ -112,33 +122,6 @@ import {
   ShoppingBag,
   ArrowLeft,
 } from 'lucide-react';
-
-interface RouteState {
-  view: 'home' | 'product' | 'collection' | 'account' | 'gallery';
-  handle?: string;
-  accountSection?: 'overview' | 'orders' | 'order-detail' | 'saved' | 'profile';
-  orderId?: string;
-}
-
-function parseUrlRoute(): RouteState {
-  if (typeof window === 'undefined') return { view: 'home' };
-  const pathname = window.location.pathname;
-  if (pathname === '/gallery' || pathname.startsWith('/gallery')) return { view: 'gallery' };
-  if (pathname === '/lookbook' || pathname.startsWith('/lookbook')) return { view: 'gallery' };
-  const prodMatch = pathname.match(/^\/products\/([a-zA-Z0-9_\-]+)/);
-  if (prodMatch) return { view: 'product', handle: prodMatch[1] };
-  const colMatch = pathname.match(/^\/collections\/([a-zA-Z0-9_\-]+)/);
-  if (colMatch) return { view: 'collection', handle: colMatch[1] };
-
-  const orderDetailMatch = pathname.match(/^\/account\/orders\/([a-zA-Z0-9_\-:]+)/);
-  if (orderDetailMatch) return { view: 'account', accountSection: 'order-detail', orderId: orderDetailMatch[1] };
-  if (pathname === '/account/orders' || pathname.startsWith('/account/orders')) return { view: 'account', accountSection: 'orders' };
-  if (pathname === '/account/saved' || pathname.startsWith('/account/saved')) return { view: 'account', accountSection: 'saved' };
-  if (pathname === '/account/profile' || pathname.startsWith('/account/profile')) return { view: 'account', accountSection: 'profile' };
-  if (pathname === '/account' || pathname.startsWith('/account')) return { view: 'account', accountSection: 'overview' };
-
-  return { view: 'home' };
-}
 
 
 
@@ -325,13 +308,17 @@ export default function App() {
     }, 3200);
   };
 
-  // URL Navigation helper
+  // URL Navigation helper & browser Back/Forward synchronization
   const navigateTo = useCallback((path: string) => {
     if (window.location.pathname !== path) {
       window.history.pushState({}, '', path);
     }
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
     setRoute(parseUrlRoute());
+  }, []);
+
+  useEffect(() => {
+    return bindBrowserPopState(setRoute);
   }, []);
 
   // 1. Fetch live catalogue from Shopify
@@ -910,6 +897,7 @@ export default function App() {
             initialTab={route.accountSection || 'overview'}
             initialOrderId={route.orderId}
             onNavigateHome={() => navigateTo('/')}
+            onNavigateAccountPath={navigateTo}
             currency={currency}
             savedItems={wishlist}
             isSavedItemsDisabled={isWishlistDisabled}
