@@ -686,9 +686,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    // Attach consistent pagination indicators
+    // Attach consistent pagination indicators without inventing false when metadata is missing
     const ordersConnection = data.data?.customer?.orders;
-    const hasMoreOrders = Boolean(ordersConnection?.pageInfo?.hasNextPage);
+    const rawHasNextPage = ordersConnection?.pageInfo?.hasNextPage;
+    const hasMoreOrders = typeof rawHasNextPage === 'boolean' ? rawHasNextPage : null;
 
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/json');
