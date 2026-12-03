@@ -343,6 +343,13 @@ export interface CustomerAccountFulfillment {
   trackingInformation?: CustomerAccountTrackingInfo[];
 }
 
+export type ConnectionCompleteness =
+  | 'complete'
+  | 'has_more'
+  | 'partial'
+  | 'unknown'
+  | 'unavailable';
+
 export interface CustomerAccountOrder {
   id: string;
   name: string | null;
@@ -355,7 +362,9 @@ export interface CustomerAccountOrder {
   totalTax?: OrderMoney | null;
   totalShipping?: OrderMoney | null;
   lineItems: CustomerAccountLineItem[];
+  lineItemsCompleteness?: ConnectionCompleteness;
   fulfillments: CustomerAccountFulfillment[];
+  fulfillmentsCompleteness?: ConnectionCompleteness;
 }
 
 export interface CustomerProfile {
@@ -395,5 +404,6 @@ export interface CustomerOrdersPage {
     startCursor?: string | null;
     endCursor?: string | null;
   };
+  ordersCompleteness?: ConnectionCompleteness;
 }
 
