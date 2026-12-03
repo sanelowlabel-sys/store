@@ -328,6 +328,84 @@ function sanitizeCursor(input?: string | null): string | null {
   return trimmed;
 }
 
+function parseStrictOrderNumberToken(token: string): number | null {
+  if (!/^\d+$/.test(token)) return null;
+  const parsed = Number(token);
+  if (!Number.isSafeInteger(parsed) || parsed < 0) return null;
+  return parsed;
+}
+
+function isValidSourceOrderNumber(value: unknown): value is number {
+  return (
+    typeof value === 'number' &&
+    Number.isSafeInteger(value) &&
+    value >= 0 &&
+    !Object.is(value, -0)
+  );
+}
+
+export type StrictCustomerOrderMatchResult<T = any> =
+  | { status: 'matched'; order: T; matchedBy: 'id' | 'name' | 'number' }
+  | { status: 'ambiguous'; matchedBy: 'id' | 'name' | 'number' }
+  | { status: 'not_found' };
+
+export function selectStrictCustomerOrder<
+  T extends { id?: unknown; name?: unknown; number?: unknown }
+>(orders: readonly T[], rawTarget: string | null | undefined): StrictCustomerOrderMatchResult<T> {
+  if (typeof rawTarget !== 'string') {
+    return { status: 'not_found' };
+  }
+  const target = rawTarget.trim();
+  if (!target) {
+    return { status: 'not_found' };
+  }
+
+  // Wrong resource-type GIDs (e.g. DraftOrder, Customer) must never fall through to numeric matching.
+  if (target.startsWith('gid://') && !target.startsWith('gid://shopify/Order/')) {
+    return { status: 'not_found' };
+  }
+
+  const candidates = orders.filter((o): o is T => Boolean(o && typeof o === 'object'));
+
+  // Tier 1: Exact order ID
+  const idMatches = candidates.filter(
+    (o) => typeof o.id === 'string' && o.id.trim().length > 0 && o.id === target
+  );
+  if (idMatches.length === 1) {
+    return { status: 'matched', order: idMatches[0], matchedBy: 'id' };
+  }
+  if (idMatches.length > 1) {
+    return { status: 'ambiguous', matchedBy: 'id' };
+  }
+
+  // Tier 2: Exact order name
+  const nameMatches = candidates.filter(
+    (o) => typeof o.name === 'string' && o.name.trim().length > 0 && o.name === target
+  );
+  if (nameMatches.length === 1) {
+    return { status: 'matched', order: nameMatches[0], matchedBy: 'name' };
+  }
+  if (nameMatches.length > 1) {
+    return { status: 'ambiguous', matchedBy: 'name' };
+  }
+
+  // Tier 3: Strictly validated decimal-integer order number
+  const targetNumber = parseStrictOrderNumberToken(target);
+  if (targetNumber !== null) {
+    const numberMatches = candidates.filter(
+      (o) => isValidSourceOrderNumber(o.number) && o.number === targetNumber
+    );
+    if (numberMatches.length === 1) {
+      return { status: 'matched', order: numberMatches[0], matchedBy: 'number' };
+    }
+    if (numberMatches.length > 1) {
+      return { status: 'ambiguous', matchedBy: 'number' };
+    }
+  }
+
+  return { status: 'not_found' };
+}
+
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
   res.setHeader('Cache-Control', 'private, no-cache, no-store, must-revalidate');
   res.setHeader('Pragma', 'no-cache');
@@ -391,8 +469,11 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return;
       }
 
-      // Case A: The identifier is an actual Shopify GraphQL GID
-      if (sanitizedId.startsWith('gid://shopify/Order/')) {
+      // Case A: The identifier is an actual Shopify Order GraphQL GID
+      if (
+        sanitizedId.startsWith('gid://shopify/Order/') &&
+        sanitizedId.length > 'gid://shopify/Order/'.length
+      ) {
         const queryRes = await fetch(customerApiEndpoint, {
           method: 'POST',
           headers: {
@@ -482,13 +563,28 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         return;
       }
 
-      // Case B: The identifier is a human order name/number (e.g. '#SN-1089' or '1089')
-      // Execute a customer-authorized paginated search across customer's orders
+      // Reject wrong resource-type GIDs (or empty Order GID prefix) without scanning orders or matching numerically
+      if (sanitizedId.startsWith('gid://')) {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error: 'ORDER_NOT_FOUND',
+            message: 'Order not found for authenticated customer.',
+            incompleteResults: false,
+          })
+        );
+        return;
+      }
+
+      // Case B: Bounded customer-authorized paginated search across up to 250 recent orders (5 pages x 50)
       let cursor: string | null = null;
       let page = 0;
-      const MAX_PAGES = 5; // Search up to 250 orders
-      let matchedOrder: any = null;
+      const MAX_PAGES = 5;
+      const collectedOrders: any[] = [];
       let hasMorePages = false;
+      let unknownCompleteness = false;
+      let hadMalformedEdges = false;
 
       while (page < MAX_PAGES) {
         page++;
@@ -549,55 +645,145 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
         }
 
         const ordersConnection = pageJson.data?.customer?.orders;
-        const edges = ordersConnection?.edges || [];
-        const pageInfo = ordersConnection?.pageInfo || {};
-
-        matchedOrder = edges
-          .map((e: any) => e.node)
-          .find(
-            (o: any) =>
-              o.id === sanitizedId ||
-              o.name === sanitizedId ||
-              o.number === Number(sanitizedId) ||
-              String(o.number) === sanitizedId.replace(/\D/g, '')
-          );
-
-        if (matchedOrder) {
-          const hasMoreLineItems = Boolean(matchedOrder.lineItems?.pageInfo?.hasNextPage);
-          const hasMoreFulfillments = Boolean(matchedOrder.fulfillments?.pageInfo?.hasNextPage);
-
-          res.statusCode = 200;
+        if (!ordersConnection || typeof ordersConnection !== 'object' || !Array.isArray(ordersConnection.edges)) {
+          res.statusCode = 502;
           res.setHeader('Content-Type', 'application/json');
           res.end(
             JSON.stringify({
-              order: {
-                ...matchedOrder,
-                hasMoreLineItems,
-                hasMoreFulfillments,
-              },
-              incompleteResults: false,
+              error: 'SHOPIFY_API_ERROR',
+              message: 'Malformed orders response from Shopify Customer Account API.',
             })
           );
           return;
         }
 
-        hasMorePages = Boolean(pageInfo.hasNextPage);
-        if (!hasMorePages || !pageInfo.endCursor) {
+        for (const edge of ordersConnection.edges) {
+          if (
+            edge &&
+            typeof edge === 'object' &&
+            !Array.isArray(edge) &&
+            edge.node &&
+            typeof edge.node === 'object' &&
+            !Array.isArray(edge.node)
+          ) {
+            collectedOrders.push(edge.node);
+          } else {
+            hadMalformedEdges = true;
+          }
+        }
+
+        const pageInfo = ordersConnection.pageInfo;
+        if (!pageInfo || typeof pageInfo !== 'object' || typeof pageInfo.hasNextPage !== 'boolean') {
+          unknownCompleteness = true;
+          hasMorePages = false;
           break;
         }
-        cursor = pageInfo.endCursor;
+
+        hasMorePages = pageInfo.hasNextPage;
+        if (!hasMorePages) {
+          break;
+        }
+        if (typeof pageInfo.endCursor !== 'string' || !pageInfo.endCursor.trim()) {
+          unknownCompleteness = true;
+          break;
+        }
+        cursor = pageInfo.endCursor.trim();
       }
 
-      // Not found after paginated search
+      const matchResult = selectStrictCustomerOrder(collectedOrders, sanitizedId);
+      const isBoundedIncomplete = hasMorePages || unknownCompleteness || hadMalformedEdges;
+
+      const buildLookupScope = (
+        matchedBy: 'id' | 'name' | 'number' | null,
+        matchStatus: 'matched' | 'ambiguous' | 'not_found'
+      ) => {
+        let scopeNote: string;
+        if (matchStatus === 'matched') {
+          if (isBoundedIncomplete && (matchedBy === 'name' || matchedBy === 'number')) {
+            scopeNote = `Matched by ${matchedBy} across ${collectedOrders.length} loaded customer orders; uniqueness was established only within the searched subset because additional pages or unknown/partial results remain.`;
+          } else if (isBoundedIncomplete) {
+            scopeNote = `Matched by ${matchedBy} across ${collectedOrders.length} loaded customer orders; additional pages or unknown/partial results remain beyond the searched subset.`;
+          } else {
+            scopeNote = `Matched by ${matchedBy} across all ${collectedOrders.length} loaded customer orders in this bounded search.`;
+          }
+        } else if (matchStatus === 'ambiguous') {
+          scopeNote = isBoundedIncomplete
+            ? `Multiple orders matched by ${matchedBy} within the ${collectedOrders.length} loaded customer orders searched; additional pages or unknown/partial results remain.`
+            : `Multiple orders matched by ${matchedBy} across ${collectedOrders.length} loaded customer orders.`;
+        } else if (hasMorePages) {
+          scopeNote = `Searched ${collectedOrders.length} recent customer orders across ${page} pages (limit ${MAX_PAGES} pages); additional pages remain.`;
+        } else if (isBoundedIncomplete) {
+          scopeNote = `Searched ${collectedOrders.length} loaded customer orders; search completeness could not be confirmed due to missing pagination metadata or malformed records.`;
+        } else {
+          scopeNote = `Searched all ${collectedOrders.length} customer orders returned.`;
+        }
+
+        return {
+          matchedBy,
+          searchedOrderCount: collectedOrders.length,
+          pagesSearched: page,
+          maxPages: MAX_PAGES,
+          hasMorePages,
+          unknownCompleteness,
+          hadMalformedRecords: hadMalformedEdges,
+          uniquenessScope:
+            matchStatus === 'matched'
+              ? isBoundedIncomplete
+                ? 'searched_subset_only'
+                : 'complete_account_orders'
+              : null,
+          scopeNote,
+        };
+      };
+
+      if (matchResult.status === 'matched') {
+        const matchedOrder = matchResult.order;
+        const hasMoreLineItems = Boolean(matchedOrder.lineItems?.pageInfo?.hasNextPage);
+        const hasMoreFulfillments = Boolean(matchedOrder.fulfillments?.pageInfo?.hasNextPage);
+
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            order: {
+              ...matchedOrder,
+              hasMoreLineItems,
+              hasMoreFulfillments,
+            },
+            incompleteResults: isBoundedIncomplete,
+            lookupScope: buildLookupScope(matchResult.matchedBy, 'matched'),
+          })
+        );
+        return;
+      }
+
+      if (matchResult.status === 'ambiguous') {
+        res.statusCode = 409;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(
+          JSON.stringify({
+            error: 'AMBIGUOUS_ORDER_IDENTIFIER',
+            message: 'Multiple customer orders matched that identifier. Please select an order by its unique ID.',
+            incompleteResults: isBoundedIncomplete,
+            lookupScope: buildLookupScope(matchResult.matchedBy, 'ambiguous'),
+          })
+        );
+        return;
+      }
+
+      // Not found after bounded paginated search
       res.statusCode = 404;
       res.setHeader('Content-Type', 'application/json');
       res.end(
         JSON.stringify({
           error: 'ORDER_NOT_FOUND',
           message: hasMorePages
-            ? 'Order not found within the 250 most recent customer orders.'
+            ? `Order not found within the ${collectedOrders.length} searched recent customer orders (bounded to up to 250 orders); additional orders exist.`
+            : isBoundedIncomplete
+            ? `Order not found within the ${collectedOrders.length} loaded customer orders; search completeness could not be confirmed.`
             : 'Order not found for authenticated customer.',
-          incompleteResults: hasMorePages,
+          incompleteResults: isBoundedIncomplete,
+          lookupScope: buildLookupScope(null, 'not_found'),
         })
       );
       return;
