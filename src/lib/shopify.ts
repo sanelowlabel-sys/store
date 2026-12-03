@@ -11,6 +11,7 @@ import {
   CustomerSession,
   CustomerOrdersPage,
   OrderMoney,
+  ConnectionCompleteness,
 } from '../types';
 
 export const SHOPIFY_STORE_DOMAIN =
@@ -1121,8 +1122,66 @@ function normalizeOrderQuantity(value: unknown): number | null {
   return null;
 }
 
+function resolveNestedConnectionCompleteness(
+  connection: any,
+  skippedEdgeCount: number,
+  fallbackHasMore?: unknown
+): ConnectionCompleteness {
+  if (
+    !connection ||
+    typeof connection !== 'object' ||
+    Array.isArray(connection) ||
+    !Array.isArray(connection.edges)
+  ) {
+    return 'unavailable';
+  }
+  if (skippedEdgeCount > 0) {
+    return 'partial';
+  }
+  const rawPageInfo = connection.pageInfo;
+  if (rawPageInfo !== undefined) {
+    if (
+      rawPageInfo &&
+      typeof rawPageInfo === 'object' &&
+      !Array.isArray(rawPageInfo) &&
+      typeof rawPageInfo.hasNextPage === 'boolean'
+    ) {
+      return rawPageInfo.hasNextPage ? 'has_more' : 'complete';
+    }
+    return 'unknown';
+  }
+  if (typeof fallbackHasMore === 'boolean') {
+    return fallbackHasMore ? 'has_more' : 'complete';
+  }
+  return 'unknown';
+}
+
+function isValidNestedEdge(edge: any): boolean {
+  return Boolean(
+    edge &&
+      typeof edge === 'object' &&
+      !Array.isArray(edge) &&
+      edge.node &&
+      typeof edge.node === 'object' &&
+      !Array.isArray(edge.node)
+  );
+}
+
+function isValidTopLevelOrderEdge(edge: any): boolean {
+  return Boolean(
+    edge &&
+      typeof edge === 'object' &&
+      !Array.isArray(edge) &&
+      edge.node &&
+      typeof edge.node === 'object' &&
+      !Array.isArray(edge.node) &&
+      typeof edge.node.id === 'string' &&
+      edge.node.id.trim().length > 0
+  );
+}
+
 export function transformCustomerOrder(node: any): CustomerAccountOrder {
-  if (!node || typeof node !== 'object') {
+  if (!node || typeof node !== 'object' || Array.isArray(node)) {
     return {
       id: '',
       name: null,
@@ -1135,13 +1194,20 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
       totalTax: null,
       totalShipping: null,
       lineItems: [],
+      lineItemsCompleteness: 'unavailable',
       fulfillments: [],
+      fulfillmentsCompleteness: 'unavailable',
     };
   }
 
-  const rawLineEdges = Array.isArray(node.lineItems?.edges) ? node.lineItems.edges : [];
-  const lineItems = rawLineEdges
-    .filter((e: any) => Boolean(e && typeof e === 'object' && e.node && typeof e.node === 'object'))
+  const rawLineEdges = Array.isArray(node.lineItems?.edges) ? node.lineItems.edges : null;
+  let skippedLineEdges = 0;
+  const lineItems = (rawLineEdges || [])
+    .filter((e: any) => {
+      const valid = isValidNestedEdge(e);
+      if (!valid) skippedLineEdges++;
+      return valid;
+    })
     .map((e: any) => {
       const lineNode = e.node;
       const rawTitle = typeof lineNode.title === 'string' ? lineNode.title.trim() : '';
@@ -1163,9 +1229,22 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
       };
     });
 
-  const rawFulfillmentEdges = Array.isArray(node.fulfillments?.edges) ? node.fulfillments.edges : [];
-  const fulfillments = rawFulfillmentEdges
-    .filter((e: any) => Boolean(e && typeof e === 'object' && e.node && typeof e.node === 'object'))
+  const lineItemsCompleteness = resolveNestedConnectionCompleteness(
+    node.lineItems,
+    skippedLineEdges,
+    node.hasMoreLineItems
+  );
+
+  const rawFulfillmentEdges = Array.isArray(node.fulfillments?.edges)
+    ? node.fulfillments.edges
+    : null;
+  let skippedFulfillmentEdges = 0;
+  const fulfillments = (rawFulfillmentEdges || [])
+    .filter((e: any) => {
+      const valid = isValidNestedEdge(e);
+      if (!valid) skippedFulfillmentEdges++;
+      return valid;
+    })
     .map((e: any) => {
       const fulNode = e.node;
       const rawTracking = Array.isArray(fulNode.trackingInformation)
@@ -1177,7 +1256,7 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
         latestShipmentStatus: normalizeOrderStatus(fulNode.latestShipmentStatus),
         estimatedDeliveryAt: normalizeOrderDateString(fulNode.estimatedDeliveryAt),
         trackingInformation: rawTracking
-          .filter((t: any) => Boolean(t && typeof t === 'object'))
+          .filter((t: any) => Boolean(t && typeof t === 'object' && !Array.isArray(t)))
           .map((t: any) => ({
             company: typeof t.company === 'string' && t.company.trim() ? t.company.trim() : null,
             number: typeof t.number === 'string' && t.number.trim() ? t.number.trim() : null,
@@ -1185,6 +1264,12 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
           })),
       };
     });
+
+  const fulfillmentsCompleteness = resolveNestedConnectionCompleteness(
+    node.fulfillments,
+    skippedFulfillmentEdges,
+    node.hasMoreFulfillments
+  );
 
   const validNumber =
     typeof node.number === 'number' &&
@@ -1211,20 +1296,27 @@ export function transformCustomerOrder(node: any): CustomerAccountOrder {
     totalShipping:
       node.totalShipping === undefined ? undefined : normalizeOrderMoney(node.totalShipping),
     lineItems,
+    lineItemsCompleteness,
     fulfillments,
+    fulfillmentsCompleteness,
   };
 }
 
 export function transformCustomerProfile(raw: any): CustomerProfile {
+  const rawAddressEdges = Array.isArray(raw?.addresses?.edges) ? raw.addresses.edges : [];
   return {
-    id: raw.id || '',
-    firstName: raw.firstName || null,
-    lastName: raw.lastName || null,
-    displayName: raw.displayName || (raw.firstName ? `${raw.firstName} ${raw.lastName || ''}`.trim() : 'Customer'),
-    emailAddress: raw.emailAddress || null,
-    phoneNumber: raw.phoneNumber || null,
-    defaultAddress: raw.defaultAddress || null,
-    addresses: (raw.addresses?.edges || []).map((e: any) => e.node),
+    id: typeof raw?.id === 'string' ? raw.id : '',
+    firstName: raw?.firstName || null,
+    lastName: raw?.lastName || null,
+    displayName:
+      raw?.displayName ||
+      (raw?.firstName ? `${raw.firstName} ${raw.lastName || ''}`.trim() : 'Customer'),
+    emailAddress: raw?.emailAddress || null,
+    phoneNumber: raw?.phoneNumber || null,
+    defaultAddress: raw?.defaultAddress || null,
+    addresses: rawAddressEdges
+      .filter((e: any) => isValidNestedEdge(e))
+      .map((e: any) => e.node),
   };
 }
 
@@ -1241,13 +1333,17 @@ export async function fetchCustomerSession(): Promise<CustomerSession> {
   return await res.json();
 }
 
-// Fetch dashboard customer data (profile + first 10 orders)
-export async function fetchCustomerDashboardData(): Promise<{
+export interface CustomerDashboardDataResult {
   profile: CustomerProfile | null;
   orders: CustomerAccountOrder[];
+  hasMoreOrders?: boolean | null;
+  ordersCompleteness?: ConnectionCompleteness;
   error?: string;
   sessionExpired?: boolean;
-}> {
+}
+
+// Fetch dashboard customer data (profile + first 10 orders)
+export async function fetchCustomerDashboardData(): Promise<CustomerDashboardDataResult> {
   try {
     const res = await fetch('/api/customer?action=dashboard', {
       method: 'GET',
@@ -1256,26 +1352,140 @@ export async function fetchCustomerDashboardData(): Promise<{
     });
 
     if (res.status === 401) {
-      return { profile: null, orders: [], sessionExpired: true };
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        sessionExpired: true,
+      };
     }
 
     if (!res.ok) {
       const err = await res.json().catch(() => ({}));
-      return { profile: null, orders: [], error: err.message || 'Failed to load customer dashboard.' };
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: err.message || 'Failed to load customer dashboard.',
+      };
     }
 
-    const json = await res.json();
-    const rawCustomer = json.data?.customer;
-    if (!rawCustomer) {
-      return { profile: null, orders: [], error: 'No customer data returned.' };
+    let json: any;
+    try {
+      json = await res.json();
+    } catch {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: 'Invalid response received from customer dashboard service.',
+      };
     }
+
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: 'Malformed response received from customer dashboard service.',
+      };
+    }
+
+    if (Array.isArray(json.errors) && json.errors.length > 0) {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: json.errors[0]?.message || 'Customer dashboard query returned errors.',
+      };
+    }
+
+    const rawCustomer = json.data?.customer;
+    if (!rawCustomer || typeof rawCustomer !== 'object' || Array.isArray(rawCustomer)) {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: 'No customer data returned.',
+      };
+    }
+
+    const rawOrders = rawCustomer.orders;
+    if (
+      !rawOrders ||
+      typeof rawOrders !== 'object' ||
+      Array.isArray(rawOrders) ||
+      !Array.isArray(rawOrders.edges)
+    ) {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: 'Customer orders data is missing or malformed.',
+      };
+    }
+
+    let invalidOrderEdges = 0;
+    const orders: CustomerAccountOrder[] = [];
+    for (const edge of rawOrders.edges) {
+      if (isValidTopLevelOrderEdge(edge)) {
+        orders.push(transformCustomerOrder(edge.node));
+      } else {
+        invalidOrderEdges++;
+      }
+    }
+
+    if (rawOrders.edges.length > 0 && orders.length === 0 && invalidOrderEdges > 0) {
+      return {
+        profile: null,
+        orders: [],
+        hasMoreOrders: null,
+        ordersCompleteness: 'unavailable',
+        error: 'Customer orders data contained invalid order records.',
+      };
+    }
+
+    let hasMoreOrders: boolean | null = null;
+    const rawPageInfo = rawOrders.pageInfo;
+    if (rawPageInfo !== undefined) {
+      if (
+        rawPageInfo &&
+        typeof rawPageInfo === 'object' &&
+        !Array.isArray(rawPageInfo) &&
+        typeof rawPageInfo.hasNextPage === 'boolean'
+      ) {
+        hasMoreOrders = rawPageInfo.hasNextPage;
+      }
+    } else if (typeof json.hasMoreOrders === 'boolean') {
+      hasMoreOrders = json.hasMoreOrders;
+    }
+
+    const ordersCompleteness: ConnectionCompleteness =
+      invalidOrderEdges > 0
+        ? 'partial'
+        : hasMoreOrders === true
+        ? 'has_more'
+        : hasMoreOrders === false
+        ? 'complete'
+        : 'unknown';
 
     const profile = transformCustomerProfile(rawCustomer);
-    const orders = (rawCustomer.orders?.edges || []).map((e: any) => transformCustomerOrder(e.node));
-
-    return { profile, orders };
+    return { profile, orders, hasMoreOrders, ordersCompleteness };
   } catch (err: any) {
-    return { profile: null, orders: [], error: err?.message || 'Error communicating with server.' };
+    return {
+      profile: null,
+      orders: [],
+      hasMoreOrders: null,
+      ordersCompleteness: 'unavailable',
+      error: err?.message || 'Error communicating with server.',
+    };
   }
 }
 
@@ -1284,6 +1494,13 @@ export async function fetchCustomerOrdersList(
   cursor?: string,
   direction?: 'next' | 'prev'
 ): Promise<CustomerOrdersPage & { error?: string; sessionExpired?: boolean }> {
+  const unavailablePageInfo = {
+    hasNextPage: false,
+    hasPreviousPage: false,
+    startCursor: null,
+    endCursor: null,
+  };
+
   try {
     const params = new URLSearchParams({ action: 'orders' });
     if (cursor) params.set('cursor', cursor);
@@ -1298,7 +1515,8 @@ export async function fetchCustomerOrdersList(
     if (res.status === 401) {
       return {
         orders: [],
-        pageInfo: { hasNextPage: false, hasPreviousPage: false },
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
         sessionExpired: true,
       };
     }
@@ -1307,21 +1525,129 @@ export async function fetchCustomerOrdersList(
       const err = await res.json().catch(() => ({}));
       return {
         orders: [],
-        pageInfo: { hasNextPage: false, hasPreviousPage: false },
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
         error: err.message || 'Failed to load orders.',
       };
     }
 
-    const json = await res.json();
-    const rawOrders = json.data?.customer?.orders;
-    const orders = (rawOrders?.edges || []).map((e: any) => transformCustomerOrder(e.node));
-    const pageInfo = rawOrders?.pageInfo || { hasNextPage: false, hasPreviousPage: false };
+    let json: any;
+    try {
+      json = await res.json();
+    } catch {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: 'Invalid response received from orders service.',
+      };
+    }
 
-    return { orders, pageInfo };
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: 'Malformed response received from orders service.',
+      };
+    }
+
+    if (Array.isArray(json.errors) && json.errors.length > 0) {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: json.errors[0]?.message || 'Orders query returned errors.',
+      };
+    }
+
+    const rawCustomer = json.data?.customer;
+    if (!rawCustomer || typeof rawCustomer !== 'object' || Array.isArray(rawCustomer)) {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: 'No customer data returned.',
+      };
+    }
+
+    const rawOrders = rawCustomer.orders;
+    if (
+      !rawOrders ||
+      typeof rawOrders !== 'object' ||
+      Array.isArray(rawOrders) ||
+      !Array.isArray(rawOrders.edges)
+    ) {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: 'Customer orders data is missing or malformed.',
+      };
+    }
+
+    let invalidOrderEdges = 0;
+    const orders: CustomerAccountOrder[] = [];
+    for (const edge of rawOrders.edges) {
+      if (isValidTopLevelOrderEdge(edge)) {
+        orders.push(transformCustomerOrder(edge.node));
+      } else {
+        invalidOrderEdges++;
+      }
+    }
+
+    if (rawOrders.edges.length > 0 && orders.length === 0 && invalidOrderEdges > 0) {
+      return {
+        orders: [],
+        pageInfo: unavailablePageInfo,
+        ordersCompleteness: 'unavailable',
+        error: 'Customer orders data contained invalid order records.',
+      };
+    }
+
+    const rawPageInfo = rawOrders.pageInfo;
+    const isValidPageInfoObj = Boolean(
+      rawPageInfo && typeof rawPageInfo === 'object' && !Array.isArray(rawPageInfo)
+    );
+    const hasNextBool = isValidPageInfoObj && typeof rawPageInfo.hasNextPage === 'boolean';
+    const hasPrevBool = isValidPageInfoObj && typeof rawPageInfo.hasPreviousPage === 'boolean';
+
+    const startCursor =
+      isValidPageInfoObj && typeof rawPageInfo.startCursor === 'string' && rawPageInfo.startCursor.trim()
+        ? rawPageInfo.startCursor.trim()
+        : null;
+    const endCursor =
+      isValidPageInfoObj && typeof rawPageInfo.endCursor === 'string' && rawPageInfo.endCursor.trim()
+        ? rawPageInfo.endCursor.trim()
+        : null;
+
+    const hasNextPage = hasNextBool ? Boolean(rawPageInfo.hasNextPage) : false;
+    const hasPreviousPage = hasPrevBool ? Boolean(rawPageInfo.hasPreviousPage) : false;
+
+    const ordersCompleteness: ConnectionCompleteness =
+      invalidOrderEdges > 0
+        ? 'partial'
+        : !hasNextBool || !hasPrevBool
+        ? 'unknown'
+        : hasNextPage
+        ? 'has_more'
+        : 'complete';
+
+    return {
+      orders,
+      pageInfo: {
+        hasNextPage,
+        hasPreviousPage,
+        startCursor,
+        endCursor,
+      },
+      ordersCompleteness,
+    };
   } catch (err: any) {
     return {
       orders: [],
-      pageInfo: { hasNextPage: false, hasPreviousPage: false },
+      pageInfo: unavailablePageInfo,
+      ordersCompleteness: 'unavailable',
       error: err?.message || 'Error connecting to orders service.',
     };
   }
