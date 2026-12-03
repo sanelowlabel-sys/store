@@ -27,6 +27,7 @@ import {
   CustomerOrdersPage,
   CustomerSession,
   Product,
+  ConnectionCompleteness,
 } from '../types';
 import {
   fetchCustomerSession,
@@ -212,6 +213,8 @@ export interface DashboardDataState {
   isSessionLoading: boolean;
   profile: CustomerProfile | null;
   orders: CustomerAccountOrder[];
+  ordersCompleteness: ConnectionCompleteness;
+  isOrdersDataStale: boolean;
   isDataLoading: boolean;
   isPaginating: boolean;
   hasAttemptedOrdersLoad: boolean;
@@ -229,6 +232,8 @@ export interface DashboardApiDependencies {
   fetchDashboardData: () => Promise<{
     profile: CustomerProfile | null;
     orders: CustomerAccountOrder[];
+    hasMoreOrders?: boolean | null;
+    ordersCompleteness?: ConnectionCompleteness;
     error?: string;
     sessionExpired?: boolean;
   }>;
@@ -254,6 +259,8 @@ export function createInitialDashboardState(
     isSessionLoading: true,
     profile: null,
     orders: [],
+    ordersCompleteness: 'unknown',
+    isOrdersDataStale: false,
     isDataLoading: false,
     isPaginating: false,
     hasAttemptedOrdersLoad: false,
@@ -383,16 +390,29 @@ export class CustomerDashboardController {
       }
 
       if (res.error) {
-        this.setState({
-          dataError: res.error,
+        this.setState((prev) => ({
+          ...prev,
+          dataError: res.error!,
+          ordersCompleteness: prev.orders.length > 0 ? prev.ordersCompleteness : 'unavailable',
+          isOrdersDataStale: prev.orders.length > 0,
           hasAttemptedOrdersLoad: true,
           isDataLoading: false,
           isPaginating: false,
-        });
+        }));
       } else {
+        const resolvedCompleteness: ConnectionCompleteness =
+          res.ordersCompleteness ??
+          (res.hasMoreOrders === true
+            ? 'has_more'
+            : res.hasMoreOrders === false
+            ? 'complete'
+            : 'unknown');
+
         this.setState({
           profile: res.profile,
           orders: res.orders,
+          ordersCompleteness: resolvedCompleteness,
+          isOrdersDataStale: false,
           hasAttemptedOrdersLoad: true,
           hasOrdersPagination: false,
           hasNextPage: false,
@@ -405,12 +425,15 @@ export class CustomerDashboardController {
       }
     } catch (err: any) {
       if (this.disposed || reqId !== this.ordersRequestId) return;
-      this.setState({
+      this.setState((prev) => ({
+        ...prev,
         dataError: err?.message || 'Failed to load dashboard data.',
+        ordersCompleteness: prev.orders.length > 0 ? prev.ordersCompleteness : 'unavailable',
+        isOrdersDataStale: prev.orders.length > 0,
         hasAttemptedOrdersLoad: true,
         isDataLoading: false,
         isPaginating: false,
-      });
+      }));
     }
   }
 
@@ -447,19 +470,40 @@ export class CustomerDashboardController {
         }
 
         if (res.error) {
-          this.setState({
-            dataError: res.error,
+          this.setState((prev) => ({
+            ...prev,
+            dataError: res.error!,
+            ordersCompleteness: prev.orders.length > 0 ? prev.ordersCompleteness : 'unavailable',
+            isOrdersDataStale: prev.orders.length > 0,
             hasAttemptedOrdersLoad: true,
             isDataLoading: false,
             isPaginating: false,
-          });
+          }));
         } else {
+          const hasNextBool = typeof res.pageInfo?.hasNextPage === 'boolean';
+          const hasPrevBool = typeof res.pageInfo?.hasPreviousPage === 'boolean';
+          const hasNextPage = hasNextBool ? res.pageInfo.hasNextPage : false;
+          const hasPrevPage = hasPrevBool ? res.pageInfo.hasPreviousPage : false;
+          const startCursor =
+            typeof res.pageInfo?.startCursor === 'string' && res.pageInfo.startCursor.trim()
+              ? res.pageInfo.startCursor.trim()
+              : null;
+          const endCursor =
+            typeof res.pageInfo?.endCursor === 'string' && res.pageInfo.endCursor.trim()
+              ? res.pageInfo.endCursor.trim()
+              : null;
+          const resolvedCompleteness: ConnectionCompleteness =
+            res.ordersCompleteness ??
+            (hasNextBool && hasPrevBool ? (hasNextPage ? 'has_more' : 'complete') : 'unknown');
+
           this.setState({
             orders: res.orders,
-            hasNextPage: Boolean(res.pageInfo?.hasNextPage),
-            hasPrevPage: Boolean(res.pageInfo?.hasPreviousPage),
-            startCursor: res.pageInfo?.startCursor || null,
-            endCursor: res.pageInfo?.endCursor || null,
+            ordersCompleteness: resolvedCompleteness,
+            isOrdersDataStale: false,
+            hasNextPage,
+            hasPrevPage,
+            startCursor,
+            endCursor,
             hasOrdersPagination: true,
             hasAttemptedOrdersLoad: true,
             isDataLoading: false,
@@ -468,12 +512,15 @@ export class CustomerDashboardController {
         }
       } catch (err: any) {
         if (this.disposed || reqId !== this.ordersRequestId) return;
-        this.setState({
+        this.setState((prev) => ({
+          ...prev,
           dataError: err?.message || 'Failed to load orders.',
+          ordersCompleteness: prev.orders.length > 0 ? prev.ordersCompleteness : 'unavailable',
+          isOrdersDataStale: prev.orders.length > 0,
           hasAttemptedOrdersLoad: true,
           isDataLoading: false,
           isPaginating: false,
-        });
+        }));
       } finally {
         if (this.inFlightOrdersPromise === promise) {
           this.inFlightOrdersPromise = null;
@@ -1201,6 +1248,8 @@ export interface CustomerDashboardAuthenticatedViewProps {
   isDataLoading: boolean;
   isPaginating: boolean;
   hasAttemptedOrdersLoad?: boolean;
+  ordersCompleteness?: ConnectionCompleteness;
+  isOrdersDataStale?: boolean;
   dataError: string | null;
   isLoggingOut: boolean;
   hasNextPage: boolean;
@@ -1241,6 +1290,8 @@ export function CustomerDashboardAuthenticatedView({
   isDataLoading,
   isPaginating,
   hasAttemptedOrdersLoad = true,
+  ordersCompleteness,
+  isOrdersDataStale = false,
   dataError,
   isLoggingOut,
   hasNextPage,
@@ -1271,6 +1322,24 @@ export function CustomerDashboardAuthenticatedView({
 }: CustomerDashboardAuthenticatedViewProps) {
   const isWaitingForOrders = orders.length === 0 && (isDataLoading || isPaginating || !hasAttemptedOrdersLoad);
   const ordersLoadFailed = !isWaitingForOrders && Boolean(dataError && orders.length === 0);
+  const hasRetainedOrdersError = Boolean(dataError && orders.length > 0);
+  const showStaleOrdersWarning = hasRetainedOrdersError || (isOrdersDataStale && orders.length > 0);
+  const effectiveOrdersCompleteness: ConnectionCompleteness =
+    ordersCompleteness ?? (ordersLoadFailed ? 'unavailable' : hasNextPage ? 'has_more' : 'complete');
+
+  const isWholeAccountOrderHistory =
+    effectiveOrdersCompleteness === 'complete' && !hasPrevPage && !hasNextPage;
+
+  const missingPrevCursor = hasPrevPage && !startCursor;
+  const missingNextCursor = hasNextPage && !endCursor;
+  const missingCursorMessage =
+    missingPrevCursor && missingNextCursor
+      ? 'Earlier and additional orders exist, but pagination cursor metadata is missing so adjacent pages cannot be loaded.'
+      : missingPrevCursor
+      ? 'Earlier orders exist before this page, but pagination cursor metadata is missing so the previous page cannot be loaded.'
+      : missingNextCursor
+      ? 'More orders exist beyond this page, but pagination cursor metadata is missing so additional pages cannot be loaded.'
+      : '';
 
   const filteredOrders = useMemo(
     () => filterLoadedOrders(orders, orderSearch, orderStatusFilter),
@@ -1286,12 +1355,24 @@ export function CustomerDashboardAuthenticatedView({
     return list.filter((addr) => addr.id !== profile.defaultAddress?.id);
   }, [profile]);
 
+  const ordersNavBadge: number | string | undefined =
+    !isWaitingForOrders &&
+    !ordersLoadFailed &&
+    orders.length > 0 &&
+    !hasPrevPage &&
+    effectiveOrdersCompleteness !== 'partial' &&
+    effectiveOrdersCompleteness !== 'unknown'
+      ? effectiveOrdersCompleteness === 'has_more' || hasNextPage
+        ? `${orders.length}+`
+        : orders.length
+      : undefined;
+
   const navItems: Array<{
     id: Exclude<DashboardTab, 'order-detail'>;
     label: string;
     icon: React.ReactNode;
     isActive: boolean;
-    badge?: number;
+    badge?: number | string;
   }> = [
     {
       id: 'overview',
@@ -1304,7 +1385,7 @@ export function CustomerDashboardAuthenticatedView({
       label: 'Orders',
       icon: <Package className="w-4 h-4 shrink-0" />,
       isActive: isOrdersSection,
-      badge: !isWaitingForOrders && !ordersLoadFailed && orders.length > 0 ? orders.length : undefined,
+      badge: ordersNavBadge,
     },
     {
       id: 'saved',
@@ -1399,7 +1480,7 @@ export function CustomerDashboardAuthenticatedView({
                       <span className={item.isActive ? 'text-red-500' : 'text-[#64748b]'}>{item.icon}</span>
                       <span>{item.label}</span>
                     </span>
-                    {typeof item.badge === 'number' && (
+                    {typeof item.badge !== 'undefined' && (
                       <span
                         className={`px-2 py-0.5 rounded-md text-[11px] font-mono tabular-nums ${
                           item.isActive
@@ -1442,20 +1523,27 @@ export function CustomerDashboardAuthenticatedView({
 
           {/* Main Content Panel */}
           <main className="lg:col-span-9 space-y-6 min-w-0">
-            {/* Error Banner when existing orders are retained */}
-            {dataError && orders.length > 0 && (
-              <div className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-red-800">
+            {/* Error Banner when previously loaded orders are retained after a failed refresh */}
+            {hasRetainedOrdersError && (
+              <div
+                role="alert"
+                className="p-4 rounded-xl bg-red-50 border border-red-200 flex flex-col sm:flex-row sm:items-center justify-between gap-3 text-red-800"
+              >
                 <div className="flex items-start gap-2.5 text-xs">
                   <AlertCircle className="w-4 h-4 text-red-600 shrink-0 mt-0.5" />
                   <div className="space-y-0.5">
-                    <p className="font-semibold text-red-900">Account request issue</p>
-                    <p>{dataError}</p>
+                    <p className="font-semibold text-red-900">
+                      Could not refresh orders — showing previously loaded data
+                    </p>
+                    <p>
+                      {dataError} The orders shown below are from an earlier load and may not reflect current account status.
+                    </p>
                   </div>
                 </div>
                 <button
                   type="button"
                   onClick={() => (isOrdersSection ? onLoadOrdersPage() : onRefreshDashboard())}
-                  className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer"
+                  className="self-start sm:self-auto inline-flex items-center gap-1.5 px-3 py-1.5 rounded-lg bg-white border border-red-200 text-xs font-semibold text-red-700 hover:bg-red-100 transition-colors cursor-pointer shrink-0"
                 >
                   <RefreshCw className="w-3.5 h-3.5" />
                   <span>Retry</span>
@@ -1544,8 +1632,20 @@ export function CustomerDashboardAuthenticatedView({
                     <p className="text-xs text-[#64748b]">
                       {ordersLoadFailed
                         ? 'Unable to load orders'
-                        : hasNextPage || hasPrevPage
-                        ? 'Loaded on current page'
+                        : showStaleOrdersWarning
+                        ? 'Previously loaded (refresh failed — may be outdated)'
+                        : hasNextPage && hasPrevPage
+                        ? 'Loaded on current page (earlier & more orders exist)'
+                        : hasPrevPage
+                        ? 'Loaded on current page (earlier orders exist)'
+                        : hasNextPage
+                        ? 'Loaded on current page (more orders exist)'
+                        : effectiveOrdersCompleteness === 'has_more'
+                        ? 'Loaded in overview (more orders exist)'
+                        : effectiveOrdersCompleteness === 'partial'
+                        ? 'Loaded in overview (partial data)'
+                        : effectiveOrdersCompleteness === 'unknown'
+                        ? 'Loaded in overview (completeness unknown)'
                         : 'On currently loaded page'}
                     </p>
                   </div>
@@ -1567,6 +1667,24 @@ export function CustomerDashboardAuthenticatedView({
                         <p className="text-xs text-[#64748b] font-mono tabular-nums">
                           {formatOrderDate(orders[0].processedAt)} · {formatFinancialLabel(orders[0].financialStatus)}
                         </p>
+                      </>
+                    ) : hasPrevPage || hasNextPage ? (
+                      <>
+                        <p className="text-sm font-heading font-bold text-[#475569]">
+                          No orders returned on this page
+                        </p>
+                        <p className="text-xs text-[#64748b]">
+                          {hasPrevPage && hasNextPage
+                            ? 'Earlier and additional orders exist on adjacent pages'
+                            : hasPrevPage
+                            ? 'Earlier orders exist on previous pages'
+                            : 'Additional orders exist beyond this page'}
+                        </p>
+                      </>
+                    ) : effectiveOrdersCompleteness === 'unknown' || effectiveOrdersCompleteness === 'has_more' || effectiveOrdersCompleteness === 'partial' ? (
+                      <>
+                        <p className="text-sm font-heading font-bold text-amber-800">Unconfirmed</p>
+                        <p className="text-xs text-[#64748b]">Order completeness could not be verified</p>
                       </>
                     ) : (
                       <>
@@ -1628,6 +1746,36 @@ export function CustomerDashboardAuthenticatedView({
                     </div>
                   )}
 
+                  {!ordersLoadFailed &&
+                    orders.length > 0 &&
+                    (effectiveOrdersCompleteness === 'has_more' ||
+                      effectiveOrdersCompleteness === 'partial' ||
+                      effectiveOrdersCompleteness === 'unknown') && (
+                      <div
+                        role="status"
+                        className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex flex-col sm:flex-row sm:items-center justify-between gap-3"
+                      >
+                        <div className="flex items-start gap-2.5">
+                          <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                          <span>
+                            {effectiveOrdersCompleteness === 'has_more'
+                              ? `More orders exist beyond the ${orders.length} loaded in this overview. Open Orders to browse additional pages.`
+                              : effectiveOrdersCompleteness === 'partial'
+                              ? `Some order records could not be loaded cleanly. Counts and summaries reflect only the ${orders.length} loaded ${orders.length === 1 ? 'order' : 'orders'}.`
+                              : `Order completeness could not be confirmed because pagination metadata was missing or invalid. More orders may exist beyond the ${orders.length} loaded here.`}
+                          </span>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={() => onSelectTab('orders')}
+                          className="self-start sm:self-auto inline-flex items-center gap-1 px-3 py-1.5 rounded-lg bg-white border border-amber-300 text-xs font-semibold text-amber-900 hover:bg-amber-100 transition-colors cursor-pointer shrink-0"
+                        >
+                          <span>View all orders</span>
+                          <ChevronRight className="w-3.5 h-3.5" />
+                        </button>
+                      </div>
+                    )}
+
                   {ordersLoadFailed ? (
                     <div className="py-10 text-center space-y-4">
                       <div className="w-12 h-12 mx-auto rounded-full bg-red-50 border border-red-200 flex items-center justify-center text-red-600">
@@ -1660,27 +1808,97 @@ export function CustomerDashboardAuthenticatedView({
                       </div>
                     </div>
                   ) : orders.length === 0 ? (
-                    <div className="py-10 text-center space-y-4">
-                      <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
-                        <ShoppingBag className="w-5 h-5" />
+                    isWholeAccountOrderHistory ? (
+                      <div className="py-10 text-center space-y-4">
+                        <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
+                          <ShoppingBag className="w-5 h-5" />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-sm font-heading font-bold text-[#0f172a]">
+                            No orders yet
+                          </p>
+                          <p className="text-xs text-[#64748b] max-w-sm mx-auto">
+                            Orders completed with your account email will show here once synced.
+                          </p>
+                        </div>
+                        <button
+                          type="button"
+                          onClick={onNavigateHome}
+                          className="inline-flex items-center gap-2 min-h-[40px] px-5 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold tracking-wide transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                        >
+                          <ShoppingBag className="w-3.5 h-3.5" />
+                          <span>Shop merch</span>
+                        </button>
                       </div>
-                      <div className="space-y-1">
-                        <p className="text-sm font-heading font-bold text-[#0f172a]">
-                          No orders yet
-                        </p>
-                        <p className="text-xs text-[#64748b] max-w-sm mx-auto">
-                          Orders completed with your account email will show here once synced.
-                        </p>
+                    ) : hasPrevPage || hasNextPage ? (
+                      <div className="py-10 text-center space-y-4">
+                        <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
+                          <ShoppingBag className="w-5 h-5" />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-sm font-heading font-bold text-[#0f172a]">
+                            No orders returned on this page
+                          </p>
+                          <p className="text-xs text-[#64748b] max-w-md mx-auto">
+                            {hasPrevPage && hasNextPage
+                              ? 'This page contains 0 loaded orders, though earlier and additional orders exist on adjacent pages.'
+                              : hasPrevPage
+                              ? 'This page contains 0 loaded orders, though earlier orders exist on previous pages.'
+                              : 'This page contains 0 loaded orders, though additional orders exist beyond this page.'}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-3">
+                          <button
+                            type="button"
+                            onClick={onRefreshDashboard}
+                            className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Refresh</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelectTab('orders')}
+                            className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <span>Open orders</span>
+                          </button>
+                        </div>
                       </div>
-                      <button
-                        type="button"
-                        onClick={onNavigateHome}
-                        className="inline-flex items-center gap-2 min-h-[40px] px-5 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold tracking-wide transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                      >
-                        <ShoppingBag className="w-3.5 h-3.5" />
-                        <span>Shop merch</span>
-                      </button>
-                    </div>
+                    ) : (
+                      <div className="py-10 text-center space-y-4">
+                        <div className="w-12 h-12 mx-auto rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700">
+                          <AlertTriangle className="w-5 h-5" />
+                        </div>
+                        <div className="space-y-1">
+                          <p className="text-sm font-heading font-bold text-[#0f172a]">
+                            Order completeness could not be confirmed
+                          </p>
+                          <p className="text-xs text-[#64748b] max-w-md mx-auto">
+                            {effectiveOrdersCompleteness === 'has_more'
+                              ? 'Additional orders were reported on your account, though none were included in this overview response.'
+                              : 'No orders were returned in this response, and pagination metadata was missing or invalid, so additional orders cannot be ruled out.'}
+                          </p>
+                        </div>
+                        <div className="flex flex-wrap items-center justify-center gap-3">
+                          <button
+                            type="button"
+                            onClick={onRefreshDashboard}
+                            className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <RefreshCw className="w-3.5 h-3.5" />
+                            <span>Refresh</span>
+                          </button>
+                          <button
+                            type="button"
+                            onClick={() => onSelectTab('orders')}
+                            className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <span>Open orders</span>
+                          </button>
+                        </div>
+                      </div>
+                    )
                   ) : (
                     <div className="divide-y divide-[#e2e8f0]">
                       {orders.slice(0, 3).map((order) => {
@@ -1822,80 +2040,175 @@ export function CustomerDashboardAuthenticatedView({
                       </button>
                     </div>
                   </div>
-                ) : orders.length === 0 ? (
-                  <div className="py-12 text-center space-y-4">
-                    <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
-                      <ShoppingBag className="w-6 h-6" />
-                    </div>
-                    <div className="space-y-1">
-                      <h3 className="text-sm font-heading font-bold text-[#0f172a]">
-                        No orders yet
-                      </h3>
-                      <p className="text-xs text-[#64748b] max-w-sm mx-auto">
-                        Once you complete a purchase with this email, order details and tracking will appear here.
-                      </p>
-                    </div>
-                    <button
-                      type="button"
-                      onClick={onNavigateHome}
-                      className="inline-flex items-center gap-2 min-h-[40px] px-5 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold tracking-wide transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                    >
-                      <ShoppingBag className="w-3.5 h-3.5" />
-                      <span>Shop merch</span>
-                    </button>
-                  </div>
                 ) : (
-                  <div className={`space-y-5 ${isPaginating ? 'opacity-75 transition-opacity' : ''}`}>
-                    {/* Search & Fulfillment Status Filters */}
-                    <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
-                      <div className="relative flex-1 max-w-md">
-                        <Search className="w-4 h-4 text-[#64748b] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
-                        <input
-                          type="search"
-                          value={orderSearch}
-                          onChange={(e) => onOrderSearchChange(e.target.value)}
-                          placeholder="Search loaded orders by #, item, or tracking #"
-                          aria-label="Search loaded orders"
-                          className="w-full min-h-[42px] pl-9 pr-3 py-2 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] focus:bg-white text-xs text-[#0f172a] placeholder-[#64748b] focus:outline-none focus:ring-2 focus:ring-red-600 focus:border-red-600"
-                        />
-                      </div>
-
-                      <div
-                        role="group"
-                        aria-label="Filter loaded orders by fulfillment status"
-                        className="inline-flex flex-wrap items-center gap-1.5"
-                      >
-                        {(
-                          [
-                            { id: 'all', label: 'All' },
-                            { id: 'fulfilled', label: 'Fulfilled' },
-                            { id: 'unfulfilled', label: 'Not fully fulfilled' },
-                          ] as Array<{ id: OrderStatusFilter; label: string }>
-                        ).map((filterOption) => {
-                          const isSelected = orderStatusFilter === filterOption.id;
-                          return (
+                  <div className="space-y-5">
+                    {orders.length === 0 ? (
+                      isWholeAccountOrderHistory ? (
+                        <div className="py-12 text-center space-y-4">
+                          <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
+                            <ShoppingBag className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1">
+                            <h3 className="text-sm font-heading font-bold text-[#0f172a]">
+                              No orders yet
+                            </h3>
+                            <p className="text-xs text-[#64748b] max-w-sm mx-auto">
+                              Once you complete a purchase with this email, order details and tracking will appear here.
+                            </p>
+                          </div>
+                          <button
+                            type="button"
+                            onClick={onNavigateHome}
+                            className="inline-flex items-center gap-2 min-h-[40px] px-5 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold tracking-wide transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                          >
+                            <ShoppingBag className="w-3.5 h-3.5" />
+                            <span>Shop merch</span>
+                          </button>
+                        </div>
+                      ) : hasPrevPage || hasNextPage ? (
+                        <div className="py-12 text-center space-y-4">
+                          <div className="w-12 h-12 mx-auto rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b]">
+                            <ShoppingBag className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1">
+                            <h3 className="text-sm font-heading font-bold text-[#0f172a]">
+                              No orders returned on this page
+                            </h3>
+                            <p className="text-xs text-[#64748b] max-w-md mx-auto">
+                              {hasPrevPage && hasNextPage
+                                ? 'This page contains 0 loaded orders, though earlier and additional orders exist on adjacent pages in your order history.'
+                                : hasPrevPage
+                                ? 'This page contains 0 loaded orders, though earlier orders exist on previous pages in your order history.'
+                                : 'This page contains 0 loaded orders, though additional orders exist beyond this page.'}
+                              {effectiveOrdersCompleteness === 'unknown'
+                                ? ' Completeness for another direction could not be confirmed because pagination metadata was missing or invalid.'
+                                : effectiveOrdersCompleteness === 'partial'
+                                ? ' One or more invalid order records on this page were omitted.'
+                                : ''}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-3">
                             <button
-                              key={filterOption.id}
                               type="button"
-                              aria-pressed={isSelected}
-                              onClick={() => onOrderStatusFilterChange(filterOption.id)}
-                              className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
-                                isSelected
-                                  ? 'bg-[#0f172a] text-white'
-                                  : 'bg-[#f8fafc] text-[#475569] border border-[#e2e8f0] hover:text-[#0f172a]'
-                              }`}
+                              onClick={() => onLoadOrdersPage()}
+                              className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                             >
-                              {filterOption.label}
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Refresh</span>
                             </button>
-                          );
-                        })}
-                      </div>
-                    </div>
+                            <button
+                              type="button"
+                              onClick={onNavigateHome}
+                              className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                            >
+                              <span>Shop merch</span>
+                            </button>
+                          </div>
+                        </div>
+                      ) : (
+                        <div className="py-12 text-center space-y-4">
+                          <div className="w-12 h-12 mx-auto rounded-full bg-amber-50 border border-amber-200 flex items-center justify-center text-amber-700">
+                            <AlertTriangle className="w-6 h-6" />
+                          </div>
+                          <div className="space-y-1">
+                            <h3 className="text-sm font-heading font-bold text-[#0f172a]">
+                              Order completeness could not be confirmed
+                            </h3>
+                            <p className="text-xs text-[#64748b] max-w-md mx-auto">
+                              {effectiveOrdersCompleteness === 'has_more'
+                                ? 'Additional orders were reported, but none were returned on this page and pagination could not advance.'
+                                : 'No orders were returned on this page, and pagination metadata was missing or invalid so additional orders cannot be ruled out.'}
+                            </p>
+                          </div>
+                          <div className="flex flex-wrap items-center justify-center gap-3">
+                            <button
+                              type="button"
+                              onClick={() => onLoadOrdersPage()}
+                              className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-[#0f172a] hover:bg-slate-800 text-white rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                            >
+                              <RefreshCw className="w-3.5 h-3.5" />
+                              <span>Refresh</span>
+                            </button>
+                            <button
+                              type="button"
+                              onClick={onNavigateHome}
+                              className="inline-flex items-center gap-2 min-h-[40px] px-4 py-2 bg-white hover:bg-[#f8fafc] text-[#0f172a] border border-[#e2e8f0] rounded-xl text-xs font-semibold cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                            >
+                              <span>Shop merch</span>
+                            </button>
+                          </div>
+                        </div>
+                      )
+                    ) : (
+                      <div className={`space-y-5 ${isPaginating ? 'opacity-75 transition-opacity' : ''}`}>
+                        {/* Search & Fulfillment Status Filters */}
+                        <div className="flex flex-col md:flex-row md:items-center justify-between gap-3">
+                          <div className="relative flex-1 max-w-md">
+                            <Search className="w-4 h-4 text-[#64748b] absolute left-3 top-1/2 -translate-y-1/2 pointer-events-none" />
+                            <input
+                              type="search"
+                              value={orderSearch}
+                              onChange={(e) => onOrderSearchChange(e.target.value)}
+                              placeholder="Search loaded orders by #, item, or tracking #"
+                              aria-label="Search loaded orders"
+                              className="w-full min-h-[42px] pl-9 pr-3 py-2 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] focus:bg-white text-xs text-[#0f172a] placeholder-[#64748b] focus:outline-none focus:ring-2 focus:ring-red-600 focus:border-red-600"
+                            />
+                          </div>
 
-                    <p className="text-xs font-mono text-[#64748b] tabular-nums">
-                      Showing {filteredOrders.length} of {orders.length} loaded{' '}
-                      {orders.length === 1 ? 'order' : 'orders'} on this page.
-                    </p>
+                          <div
+                            role="group"
+                            aria-label="Filter loaded orders by fulfillment status"
+                            className="inline-flex flex-wrap items-center gap-1.5"
+                          >
+                            {(
+                              [
+                                { id: 'all', label: 'All' },
+                                { id: 'fulfilled', label: 'Fulfilled' },
+                                { id: 'unfulfilled', label: 'Not fully fulfilled' },
+                              ] as Array<{ id: OrderStatusFilter; label: string }>
+                            ).map((filterOption) => {
+                              const isSelected = orderStatusFilter === filterOption.id;
+                              return (
+                                <button
+                                  key={filterOption.id}
+                                  type="button"
+                                  aria-pressed={isSelected}
+                                  onClick={() => onOrderStatusFilterChange(filterOption.id)}
+                                  className={`min-h-[38px] px-3 py-1.5 rounded-xl text-xs font-semibold transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 ${
+                                    isSelected
+                                      ? 'bg-[#0f172a] text-white'
+                                      : 'bg-[#f8fafc] text-[#475569] border border-[#e2e8f0] hover:text-[#0f172a]'
+                                  }`}
+                                >
+                                  {filterOption.label}
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <p className="text-xs font-mono text-[#64748b] tabular-nums">
+                          Showing {filteredOrders.length} of {orders.length} loaded{' '}
+                          {orders.length === 1 ? 'order' : 'orders'} on this page.
+                          {hasPrevPage && !hasNextPage && effectiveOrdersCompleteness === 'complete' &&
+                            ' (Final page — earlier orders exist on previous pages)'}
+                          {showStaleOrdersWarning && ' (Previously loaded — refresh failed)'}
+                        </p>
+
+                        {(effectiveOrdersCompleteness === 'partial' ||
+                          effectiveOrdersCompleteness === 'unknown') && (
+                          <div
+                            role="status"
+                            className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5"
+                          >
+                            <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                            <span>
+                              {effectiveOrdersCompleteness === 'partial'
+                                ? `Partial order list: one or more order records on this page were invalid and omitted. Loaded counts, search, and filters apply only to the ${orders.length} loaded ${orders.length === 1 ? 'order' : 'orders'}.${hasNextPage ? ' Additional orders exist beyond this page.' : hasPrevPage ? ' Earlier orders exist on previous pages.' : ''}`
+                                : `Pagination completeness unknown: pagination metadata was missing or invalid, so additional orders beyond the ${orders.length} loaded here cannot be ruled out. Search and filters apply only to loaded orders.`}
+                            </span>
+                          </div>
+                        )}
 
                     {filteredOrders.length === 0 ? (
                       <div className="py-10 text-center space-y-3 border border-dashed border-[#e2e8f0] rounded-xl bg-[#f8fafc]">
@@ -1983,11 +2296,27 @@ export function CustomerDashboardAuthenticatedView({
                                   ))}
                                   <div className="min-w-0">
                                     <p className="text-xs font-medium text-[#0f172a] truncate">
-                                      {order.lineItems.length === 0
-                                        ? 'No items listed'
+                                      {order.lineItemsCompleteness === 'unavailable'
+                                        ? 'Item details unavailable'
+                                        : order.lineItems.length === 0
+                                        ? order.lineItemsCompleteness === 'partial'
+                                          ? 'Items incomplete (none loaded)'
+                                          : order.lineItemsCompleteness === 'unknown'
+                                          ? 'No items loaded (completeness unknown)'
+                                          : order.lineItemsCompleteness === 'has_more'
+                                          ? 'Items truncated (none loaded)'
+                                          : 'No items listed'
                                         : `${order.lineItems[0]?.title || 'Item title unavailable'}${
                                             order.lineItems.length > 1
                                               ? ` + ${order.lineItems.length - 1} more`
+                                              : ''
+                                          }${
+                                            order.lineItemsCompleteness === 'has_more'
+                                              ? ' (+ more items)'
+                                              : order.lineItemsCompleteness === 'partial'
+                                              ? ' (partial items)'
+                                              : order.lineItemsCompleteness === 'unknown'
+                                              ? ' (items completeness unknown)'
                                               : ''
                                           }`}
                                     </p>
@@ -2031,12 +2360,24 @@ export function CustomerDashboardAuthenticatedView({
                         })}
                       </div>
                     )}
+                      </div>
+                    )}
+
+                    {missingCursorMessage && (
+                      <div
+                        role="status"
+                        className="px-4 py-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5"
+                      >
+                        <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                        <span>{missingCursorMessage}</span>
+                      </div>
+                    )}
 
                     {(hasNextPage || hasPrevPage) && (
                       <div className="flex items-center justify-between pt-4 border-t border-[#e2e8f0]">
                         <button
                           type="button"
-                          disabled={!hasPrevPage || isPaginating}
+                          disabled={!hasPrevPage || !startCursor || isPaginating}
                           onClick={() => startCursor && onLoadOrdersPage(startCursor, 'prev')}
                           className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl border border-[#e2e8f0] bg-white text-[#0f172a] text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#f8fafc] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                         >
@@ -2046,7 +2387,7 @@ export function CustomerDashboardAuthenticatedView({
 
                         <button
                           type="button"
-                          disabled={!hasNextPage || isPaginating}
+                          disabled={!hasNextPage || !endCursor || isPaginating}
                           onClick={() => endCursor && onLoadOrdersPage(endCursor, 'next')}
                           className="inline-flex items-center gap-1.5 min-h-[40px] px-4 py-2 rounded-xl border border-[#e2e8f0] bg-white text-[#0f172a] text-xs font-semibold disabled:opacity-40 disabled:cursor-not-allowed hover:bg-[#f8fafc] cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
                         >
@@ -2130,112 +2471,207 @@ export function CustomerDashboardAuthenticatedView({
                     </div>
 
                     {/* Courier Tracking Section */}
-                    <div className="space-y-4">
-                      <div className="flex items-center gap-2">
-                        <Truck className="w-4 h-4 text-red-600" />
-                        <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[#0f172a]">
-                          Shipment & Tracking
-                        </h3>
-                      </div>
+                    {(() => {
+                      const fulfillmentCompleteness: ConnectionCompleteness =
+                        activeOrder.fulfillmentsCompleteness ?? 'complete';
+                      const lineItemsCompleteness: ConnectionCompleteness =
+                        activeOrder.lineItemsCompleteness ?? 'complete';
 
-                      {activeOrder.fulfillments.length === 0 ? (
-                        <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] text-xs text-[#64748b]">
-                          <p className="font-semibold text-[#0f172a]">
-                            No tracking information is available for this order yet.
-                          </p>
-                        </div>
-                      ) : (
-                        <div className="space-y-3">
-                          {activeOrder.fulfillments.map((f, idx) => (
-                            <div
-                              key={f.id || idx}
-                              className="p-5 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] space-y-3"
-                            >
-                              <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#e2e8f0] pb-2">
-                                <div className="flex flex-wrap items-center gap-2 text-xs font-mono uppercase">
-                                  <span className="font-bold text-[#0f172a]">
-                                    Package {idx + 1}
-                                  </span>
-                                  <span className="text-[#cbd5e1]">·</span>
-                                  <span className="font-semibold text-[#475569]">
-                                    {formatFulfillmentLabel(f.status)}
-                                  </span>
-                                  {f.latestShipmentStatus && (
-                                    <>
-                                      <span className="text-[#cbd5e1]">·</span>
-                                      <span className="font-semibold text-emerald-700">
-                                        {f.latestShipmentStatus.replace(/_/g, ' ')}
-                                      </span>
-                                    </>
-                                  )}
-                                </div>
+                      const fulfillmentHeading =
+                        fulfillmentCompleteness === 'unavailable'
+                          ? 'Shipment & Tracking (Unavailable)'
+                          : fulfillmentCompleteness === 'has_more'
+                          ? `Shipment & Tracking (${activeOrder.fulfillments.length} loaded — more exist)`
+                          : fulfillmentCompleteness === 'partial'
+                          ? `Shipment & Tracking (${activeOrder.fulfillments.length} loaded — partial)`
+                          : fulfillmentCompleteness === 'unknown'
+                          ? `Shipment & Tracking (${activeOrder.fulfillments.length} loaded — completeness unknown)`
+                          : activeOrder.fulfillments.length > 0
+                          ? `Shipment & Tracking (${activeOrder.fulfillments.length})`
+                          : 'Shipment & Tracking';
 
-                                {typeof f.estimatedDeliveryAt === 'string' &&
-                                  f.estimatedDeliveryAt.trim().length > 0 && (
-                                    <span className="text-xs font-mono text-[#64748b] tabular-nums">
-                                      Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
-                                    </span>
-                                  )}
-                              </div>
+                      const itemsHeading =
+                        lineItemsCompleteness === 'unavailable'
+                          ? 'Items (Unavailable)'
+                          : lineItemsCompleteness === 'has_more'
+                          ? `Loaded items (${activeOrder.lineItems.length} loaded — more items exist)`
+                          : lineItemsCompleteness === 'partial'
+                          ? `Loaded items (${activeOrder.lineItems.length} loaded — partial)`
+                          : lineItemsCompleteness === 'unknown'
+                          ? `Loaded items (${activeOrder.lineItems.length} loaded — completeness unknown)`
+                          : `Items (${activeOrder.lineItems.length})`;
 
-                              {f.trackingInformation && f.trackingInformation.length > 0 ? (
-                                <div className="space-y-2">
-                                  {f.trackingInformation.map((track, tIdx) => (
-                                    <div
-                                      key={tIdx}
-                                      className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white rounded-lg border border-[#e2e8f0]"
-                                    >
-                                      <div>
-                                        <p className="text-xs font-bold text-[#0f172a]">
-                                          {track.company || 'Courier'}
-                                        </p>
-                                        <p className="text-xs font-mono text-[#64748b] tabular-nums">
-                                          Tracking #: {track.number || 'Not listed'}
-                                        </p>
-                                      </div>
-
-                                      {track.url ? (
-                                        <a
-                                          href={track.url}
-                                          target="_blank"
-                                          rel="noopener noreferrer"
-                                          className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
-                                        >
-                                          <span>Track courier</span>
-                                          <ExternalLink className="w-3.5 h-3.5" />
-                                        </a>
-                                      ) : (
-                                        <span className="text-[11px] text-[#64748b] font-mono">
-                                          Tracking URL not provided by carrier
-                                        </span>
-                                      )}
-                                    </div>
-                                  ))}
-                                </div>
-                              ) : (
-                                <p className="text-xs text-[#64748b]">
-                                  No tracking information is available for this fulfillment yet.
-                                </p>
-                              )}
+                      return (
+                        <>
+                          <div className="space-y-4">
+                            <div className="flex items-center gap-2">
+                              <Truck className="w-4 h-4 text-red-600" />
+                              <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[#0f172a]">
+                                {fulfillmentHeading}
+                              </h3>
                             </div>
-                          ))}
-                        </div>
-                      )}
-                    </div>
 
-                    {/* Line Items */}
-                    <div className="space-y-4">
-                      <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[#0f172a] border-b border-[#e2e8f0] pb-2">
-                        Items ({activeOrder.lineItems.length})
-                      </h3>
+                            {fulfillmentCompleteness === 'unavailable' ? (
+                              <div className="p-4 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950">
+                                <p className="font-semibold">
+                                  Fulfillment and tracking data is unavailable for this order.
+                                </p>
+                              </div>
+                            ) : (
+                              <>
+                                {(fulfillmentCompleteness === 'has_more' ||
+                                  fulfillmentCompleteness === 'partial' ||
+                                  fulfillmentCompleteness === 'unknown') &&
+                                  activeOrder.fulfillments.length > 0 && (
+                                    <div
+                                      role="status"
+                                      className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5"
+                                    >
+                                      <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                                      <span>
+                                        {fulfillmentCompleteness === 'has_more'
+                                          ? `Showing ${activeOrder.fulfillments.length} loaded ${activeOrder.fulfillments.length === 1 ? 'fulfillment' : 'fulfillments'}. Additional fulfillments exist on this order.`
+                                          : fulfillmentCompleteness === 'partial'
+                                          ? `Some fulfillment records could not be loaded cleanly. Showing ${activeOrder.fulfillments.length} loaded ${activeOrder.fulfillments.length === 1 ? 'fulfillment' : 'fulfillments'}.`
+                                          : `Showing ${activeOrder.fulfillments.length} loaded ${activeOrder.fulfillments.length === 1 ? 'fulfillment' : 'fulfillments'}. Additional fulfillments could not be ruled out because pagination metadata was missing or invalid.`}
+                                      </span>
+                                    </div>
+                                  )}
 
-                      <div className="divide-y divide-[#e2e8f0]">
-                        {activeOrder.lineItems.length === 0 ? (
-                          <p className="py-4 text-xs text-[#64748b]">
-                            No line items listed for this order.
-                          </p>
-                        ) : (
-                          activeOrder.lineItems.map((item, idx) => (
+                                {activeOrder.fulfillments.length === 0 ? (
+                                  <div className="p-4 rounded-xl bg-[#f8fafc] border border-[#e2e8f0] text-xs text-[#64748b]">
+                                    <p className="font-semibold text-[#0f172a]">
+                                      {fulfillmentCompleteness === 'complete'
+                                        ? 'No tracking information is available for this order yet.'
+                                        : fulfillmentCompleteness === 'partial'
+                                        ? 'Fulfillment data is partial: some fulfillment records could not be loaded, and no valid shipments remain to display.'
+                                        : fulfillmentCompleteness === 'has_more'
+                                        ? 'No fulfillments were returned in this loaded subset, though additional fulfillments exist on this order.'
+                                        : 'No fulfillments were returned, and fulfillment completeness could not be confirmed.'}
+                                    </p>
+                                  </div>
+                                ) : (
+                                  <div className="space-y-3">
+                                    {activeOrder.fulfillments.map((f, idx) => (
+                                      <div
+                                        key={f.id || idx}
+                                        className="p-5 rounded-xl border border-[#e2e8f0] bg-[#f8fafc] space-y-3"
+                                      >
+                                        <div className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 border-b border-[#e2e8f0] pb-2">
+                                          <div className="flex flex-wrap items-center gap-2 text-xs font-mono uppercase">
+                                            <span className="font-bold text-[#0f172a]">
+                                              Package {idx + 1}
+                                            </span>
+                                            <span className="text-[#cbd5e1]">·</span>
+                                            <span className="font-semibold text-[#475569]">
+                                              {formatFulfillmentLabel(f.status)}
+                                            </span>
+                                            {f.latestShipmentStatus && (
+                                              <>
+                                                <span className="text-[#cbd5e1]">·</span>
+                                                <span className="font-semibold text-emerald-700">
+                                                  {f.latestShipmentStatus.replace(/_/g, ' ')}
+                                                </span>
+                                              </>
+                                            )}
+                                          </div>
+
+                                          {typeof f.estimatedDeliveryAt === 'string' &&
+                                            f.estimatedDeliveryAt.trim().length > 0 && (
+                                              <span className="text-xs font-mono text-[#64748b] tabular-nums">
+                                                Est. delivery: {formatOrderDate(f.estimatedDeliveryAt)}
+                                              </span>
+                                            )}
+                                        </div>
+
+                                        {f.trackingInformation && f.trackingInformation.length > 0 ? (
+                                          <div className="space-y-2">
+                                            {f.trackingInformation.map((track, tIdx) => (
+                                              <div
+                                                key={tIdx}
+                                                className="flex flex-col sm:flex-row sm:items-center justify-between gap-2 p-3 bg-white rounded-lg border border-[#e2e8f0]"
+                                              >
+                                                <div>
+                                                  <p className="text-xs font-bold text-[#0f172a]">
+                                                    {track.company || 'Courier'}
+                                                  </p>
+                                                  <p className="text-xs font-mono text-[#64748b] tabular-nums">
+                                                    Tracking #: {track.number || 'Not listed'}
+                                                  </p>
+                                                </div>
+
+                                                {track.url ? (
+                                                  <a
+                                                    href={track.url}
+                                                    target="_blank"
+                                                    rel="noopener noreferrer"
+                                                    className="inline-flex items-center gap-1.5 min-h-[36px] px-3 py-1.5 bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold rounded-lg transition-colors cursor-pointer self-start sm:self-auto focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
+                                                  >
+                                                    <span>Track courier</span>
+                                                    <ExternalLink className="w-3.5 h-3.5" />
+                                                  </a>
+                                                ) : (
+                                                  <span className="text-[11px] text-[#64748b] font-mono">
+                                                    Tracking URL not provided by carrier
+                                                  </span>
+                                                )}
+                                              </div>
+                                            ))}
+                                          </div>
+                                        ) : (
+                                          <p className="text-xs text-[#64748b]">
+                                            No tracking information is available for this fulfillment yet.
+                                          </p>
+                                        )}
+                                      </div>
+                                    ))}
+                                  </div>
+                                )}
+                              </>
+                            )}
+                          </div>
+
+                          {/* Line Items */}
+                          <div className="space-y-4">
+                            <h3 className="text-xs font-mono font-bold uppercase tracking-wider text-[#0f172a] border-b border-[#e2e8f0] pb-2">
+                              {itemsHeading}
+                            </h3>
+
+                            {(lineItemsCompleteness === 'has_more' ||
+                              lineItemsCompleteness === 'partial' ||
+                              lineItemsCompleteness === 'unknown') && (
+                              <div
+                                role="status"
+                                className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-950 flex items-start gap-2.5"
+                              >
+                                <Info className="w-4 h-4 text-amber-700 shrink-0 mt-0.5" />
+                                <span>
+                                  {lineItemsCompleteness === 'has_more'
+                                    ? `Showing ${activeOrder.lineItems.length} loaded ${activeOrder.lineItems.length === 1 ? 'item' : 'items'}. Additional line items exist on this order.`
+                                    : lineItemsCompleteness === 'partial'
+                                    ? `Some line item records could not be loaded cleanly. Counts and items below reflect only the ${activeOrder.lineItems.length} loaded ${activeOrder.lineItems.length === 1 ? 'item' : 'items'}.`
+                                    : `Line item completeness metadata was missing or invalid, so additional items beyond the ${activeOrder.lineItems.length} loaded here may exist on this order.`}
+                                </span>
+                              </div>
+                            )}
+
+                            <div className="divide-y divide-[#e2e8f0]">
+                              {lineItemsCompleteness === 'unavailable' ? (
+                                <p className="py-4 text-xs text-amber-900">
+                                  Line item details are unavailable for this order.
+                                </p>
+                              ) : activeOrder.lineItems.length === 0 ? (
+                                <p className="py-4 text-xs text-[#64748b]">
+                                  {lineItemsCompleteness === 'complete'
+                                    ? 'No line items listed for this order.'
+                                    : lineItemsCompleteness === 'partial'
+                                    ? 'No valid line items could be loaded from this partial order payload.'
+                                    : lineItemsCompleteness === 'has_more'
+                                    ? 'No line items were returned in this loaded subset, though additional items exist on this order.'
+                                    : 'No line items were returned, and line item completeness could not be confirmed.'}
+                                </p>
+                              ) : (
+                                activeOrder.lineItems.map((item, idx) => (
                             <div
                               key={item.id || `line-item-${idx}`}
                               className="py-3 flex items-center justify-between gap-4"
@@ -2279,10 +2715,13 @@ export function CustomerDashboardAuthenticatedView({
                                 </p>
                               </div>
                             </div>
-                          ))
-                        )}
-                      </div>
-                    </div>
+                              ))
+                              )}
+                            </div>
+                          </div>
+                        </>
+                      );
+                    })()}
 
                     {/* Financial Summary */}
                     <div className="bg-[#f8fafc] border border-[#e2e8f0] rounded-xl p-5 space-y-2 max-w-sm ml-auto text-xs font-mono tabular-nums">
@@ -2772,6 +3211,8 @@ export function CustomerDashboard({
     isSessionLoading,
     profile,
     orders,
+    ordersCompleteness,
+    isOrdersDataStale,
     isDataLoading,
     isPaginating,
     hasAttemptedOrdersLoad,
@@ -3008,6 +3449,8 @@ export function CustomerDashboard({
       isDataLoading={isDataLoading}
       isPaginating={isPaginating}
       hasAttemptedOrdersLoad={hasAttemptedOrdersLoad}
+      ordersCompleteness={ordersCompleteness}
+      isOrdersDataStale={isOrdersDataStale}
       dataError={dataError}
       isLoggingOut={isLoggingOut}
       hasNextPage={hasNextPage}
