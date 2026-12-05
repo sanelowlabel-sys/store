@@ -193,18 +193,262 @@ interface SitemapItem {
   updatedAt?: string;
 }
 
-/**
- * Paginates through all published products in the Shopify Storefront API
- * using cursor-based pagination.
- */
-async function fetchAllProducts(headers: Record<string, string>): Promise<SitemapItem[]> {
+type FetchCatalogueResult =
+  | { ok: true; items: SitemapItem[] }
+  | { ok: false; statusCode: number; message: string };
+
+export const MAX_PRODUCT_PAGES = 50; // Safety guard for up to 5,000 products
+export const MAX_COLLECTION_PAGES = 25; // Safety guard for up to 2,500 collections
+const UPSTREAM_TIMEOUT_MS = 10000;
+
+function isValidCalendarDate(year: number, month: number, day: number): boolean {
+  if (!Number.isInteger(year) || !Number.isInteger(month) || !Number.isInteger(day)) return false;
+  if (month < 1 || month > 12 || day < 1 || day > 31) return false;
+  const dt = new Date(Date.UTC(year, month - 1, day));
+  return (
+    dt.getUTCFullYear() === year &&
+    dt.getUTCMonth() === month - 1 &&
+    dt.getUTCDate() === day
+  );
+}
+
+export function formatValidSitemapDate(rawDate: unknown): string | undefined {
+  if (typeof rawDate !== 'string') return undefined;
+  const trimmed = rawDate.trim();
+  if (!trimmed) return undefined;
+
+  const dateOnlyMatch = /^(\d{4})-(\d{2})-(\d{2})$/.exec(trimmed);
+  if (dateOnlyMatch) {
+    const year = Number(dateOnlyMatch[1]);
+    const month = Number(dateOnlyMatch[2]);
+    const day = Number(dateOnlyMatch[3]);
+    if (!isValidCalendarDate(year, month, day)) return undefined;
+    return `${dateOnlyMatch[1]}-${dateOnlyMatch[2]}-${dateOnlyMatch[3]}`;
+  }
+
+  const isoTimestampMatch =
+    /^(\d{4})-(\d{2})-(\d{2})T(\d{2}):(\d{2}):(\d{2})(?:\.\d{1,9})?(Z|([+-])(\d{2}):(\d{2}))$/i.exec(
+      trimmed
+    );
+  if (!isoTimestampMatch) return undefined;
+
+  const year = Number(isoTimestampMatch[1]);
+  const month = Number(isoTimestampMatch[2]);
+  const day = Number(isoTimestampMatch[3]);
+  const hour = Number(isoTimestampMatch[4]);
+  const minute = Number(isoTimestampMatch[5]);
+  const second = Number(isoTimestampMatch[6]);
+
+  if (!isValidCalendarDate(year, month, day)) return undefined;
+  if (hour > 23 || minute > 59 || second > 59) return undefined;
+
+  if (isoTimestampMatch[8]) {
+    const offHour = Number(isoTimestampMatch[9]);
+    const offMin = Number(isoTimestampMatch[10]);
+    if (offHour > 23 || offMin > 59) return undefined;
+  }
+
+  const parsedMs = Date.parse(trimmed);
+  if (!Number.isFinite(parsedMs)) return undefined;
+
+  return new Date(parsedMs).toISOString().slice(0, 10);
+}
+
+async function fetchPaginatedCatalogue(
+  headers: Record<string, string>,
+  connectionKey: 'products' | 'collections',
+  query: string,
+  maxPages: number
+): Promise<FetchCatalogueResult> {
   const endpoint = `https://${REQUIRED_STORE_DOMAIN}/api/${SHOPIFY_API_VERSION}/graphql.json`;
   const items: SitemapItem[] = [];
   let cursor: string | null = null;
   let hasNextPage = true;
   let pageCount = 0;
-  const MAX_PAGES = 50; // Safety guard for up to 5,000 products
 
+  while (hasNextPage && pageCount < maxPages) {
+    pageCount++;
+    const controller = new AbortController();
+    const timeoutId = setTimeout(() => controller.abort(), UPSTREAM_TIMEOUT_MS);
+    let abortListener: (() => void) | null = null;
+
+    let res: Response;
+    let json: any;
+    try {
+      try {
+        res = await fetch(endpoint, {
+          method: 'POST',
+          headers,
+          body: JSON.stringify({ query, variables: { cursor } }),
+          signal: controller.signal,
+        });
+      } catch {
+        return controller.signal.aborted
+          ? {
+              ok: false,
+              statusCode: 504,
+              message: 'Sitemap unavailable: storefront catalogue request timed out.',
+            }
+          : {
+              ok: false,
+              statusCode: 502,
+              message: 'Sitemap unavailable: failed to reach storefront catalogue.',
+            };
+      }
+
+      if (!res.ok) {
+        if (res.body && !res.body.locked) {
+          void res.body.cancel().catch(() => {});
+        }
+        return {
+          ok: false,
+          statusCode: 502,
+          message: 'Sitemap unavailable: storefront catalogue returned an error.',
+        };
+      }
+
+      try {
+        const jsonPromise = res.json();
+        jsonPromise.catch(() => {});
+
+        const abortPromise = new Promise<never>((_resolve, reject) => {
+          if (controller.signal.aborted) {
+            reject(new Error('Sitemap upstream request aborted'));
+            return;
+          }
+          abortListener = () => {
+            reject(new Error('Sitemap upstream request aborted'));
+          };
+          controller.signal.addEventListener('abort', abortListener, { once: true });
+        });
+
+        json = await Promise.race([jsonPromise, abortPromise]);
+      } catch {
+        if (controller.signal.aborted) {
+          if (res.body && !res.body.locked) {
+            void res.body.cancel().catch(() => {});
+          }
+          return {
+            ok: false,
+            statusCode: 504,
+            message: 'Sitemap unavailable: storefront catalogue request timed out.',
+          };
+        }
+        return {
+          ok: false,
+          statusCode: 502,
+          message: 'Sitemap unavailable: malformed storefront catalogue response.',
+        };
+      }
+    } finally {
+      if (abortListener) {
+        controller.signal.removeEventListener('abort', abortListener);
+      }
+      clearTimeout(timeoutId);
+    }
+
+    if (!json || typeof json !== 'object' || Array.isArray(json)) {
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'Sitemap unavailable: malformed storefront catalogue payload.',
+      };
+    }
+
+    if (Array.isArray(json.errors) && json.errors.length > 0) {
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'Sitemap unavailable: storefront catalogue query failed.',
+      };
+    }
+
+    const pageData = json.data?.[connectionKey];
+    if (!pageData || typeof pageData !== 'object' || Array.isArray(pageData)) {
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'Sitemap unavailable: missing catalogue connection in storefront response.',
+      };
+    }
+
+    if (!Array.isArray(pageData.edges)) {
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'Sitemap unavailable: malformed catalogue edges in storefront response.',
+      };
+    }
+
+    for (const edge of pageData.edges) {
+      if (!edge || typeof edge !== 'object' || !edge.node || typeof edge.node !== 'object') {
+        return {
+          ok: false,
+          statusCode: 502,
+          message: 'Sitemap unavailable: malformed catalogue entry in storefront response.',
+        };
+      }
+
+      const handle = typeof edge.node.handle === 'string' ? edge.node.handle.trim() : '';
+      if (!handle) {
+        return {
+          ok: false,
+          statusCode: 502,
+          message: 'Sitemap unavailable: missing item handle in storefront response.',
+        };
+      }
+
+      items.push({
+        handle,
+        updatedAt: typeof edge.node.updatedAt === 'string' ? edge.node.updatedAt : undefined,
+      });
+    }
+
+    const pageInfo = pageData.pageInfo;
+    if (
+      !pageInfo ||
+      typeof pageInfo !== 'object' ||
+      typeof pageInfo.hasNextPage !== 'boolean'
+    ) {
+      return {
+        ok: false,
+        statusCode: 502,
+        message: 'Sitemap unavailable: malformed pagination metadata in storefront response.',
+      };
+    }
+
+    hasNextPage = pageInfo.hasNextPage;
+    if (hasNextPage) {
+      const endCursor = typeof pageInfo.endCursor === 'string' ? pageInfo.endCursor.trim() : '';
+      if (!endCursor) {
+        return {
+          ok: false,
+          statusCode: 502,
+          message: 'Sitemap unavailable: incomplete pagination cursor from storefront.',
+        };
+      }
+      cursor = endCursor;
+    } else {
+      cursor = null;
+    }
+  }
+
+  if (hasNextPage) {
+    return {
+      ok: false,
+      statusCode: 503,
+      message: 'Sitemap unavailable: catalogue exceeded pagination limit before completion.',
+    };
+  }
+
+  return { ok: true, items };
+}
+
+/**
+ * Paginates through all published products in the Shopify Storefront API
+ * using cursor-based pagination.
+ */
+async function fetchAllProducts(headers: Record<string, string>): Promise<FetchCatalogueResult> {
   const query = `
     query SitemapProducts($cursor: String) @inContext(country: ZA) {
       products(first: 100, after: $cursor) {
@@ -222,49 +466,14 @@ async function fetchAllProducts(headers: Record<string, string>): Promise<Sitema
     }
   `;
 
-  while (hasNextPage && pageCount < MAX_PAGES) {
-    pageCount++;
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ query, variables: { cursor } }),
-      });
-
-      if (!res.ok) break;
-      const json = await res.json();
-      const pageData = json.data?.products;
-      if (!pageData) break;
-
-      for (const edge of pageData.edges || []) {
-        if (edge.node?.handle) {
-          items.push(edge.node);
-        }
-      }
-
-      hasNextPage = Boolean(pageData.pageInfo?.hasNextPage);
-      cursor = pageData.pageInfo?.endCursor || null;
-      if (!cursor) break;
-    } catch {
-      break;
-    }
-  }
-
-  return items;
+  return fetchPaginatedCatalogue(headers, 'products', query, MAX_PRODUCT_PAGES);
 }
 
 /**
  * Paginates through all published collections in the Shopify Storefront API
  * using cursor-based pagination.
  */
-async function fetchAllCollections(headers: Record<string, string>): Promise<SitemapItem[]> {
-  const endpoint = `https://${REQUIRED_STORE_DOMAIN}/api/${SHOPIFY_API_VERSION}/graphql.json`;
-  const items: SitemapItem[] = [];
-  let cursor: string | null = null;
-  let hasNextPage = true;
-  let pageCount = 0;
-  const MAX_PAGES = 25; // Safety guard for up to 2,500 collections
-
+async function fetchAllCollections(headers: Record<string, string>): Promise<FetchCatalogueResult> {
   const query = `
     query SitemapCollections($cursor: String) @inContext(country: ZA) {
       collections(first: 100, after: $cursor) {
@@ -282,74 +491,92 @@ async function fetchAllCollections(headers: Record<string, string>): Promise<Sit
     }
   `;
 
-  while (hasNextPage && pageCount < MAX_PAGES) {
-    pageCount++;
-    try {
-      const res = await fetch(endpoint, {
-        method: 'POST',
-        headers,
-        body: JSON.stringify({ query, variables: { cursor } }),
-      });
+  return fetchPaginatedCatalogue(headers, 'collections', query, MAX_COLLECTION_PAGES);
+}
 
-      if (!res.ok) break;
-      const json = await res.json();
-      const pageData = json.data?.collections;
-      if (!pageData) break;
-
-      for (const edge of pageData.edges || []) {
-        if (edge.node?.handle) {
-          items.push(edge.node);
-        }
-      }
-
-      hasNextPage = Boolean(pageData.pageInfo?.hasNextPage);
-      cursor = pageData.pageInfo?.endCursor || null;
-      if (!cursor) break;
-    } catch {
-      break;
-    }
+function sendSitemapError(
+  res: ServerResponse,
+  statusCode: number,
+  message: string,
+  isPreview: boolean
+) {
+  if (res.headersSent) return;
+  res.statusCode = statusCode;
+  res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  if (isPreview) {
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
   }
-
-  return items;
+  res.end(message);
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  const host = typeof req.headers?.host === 'string' ? req.headers.host : '';
+  const isPreview = isPreviewDeployment(host);
+
   try {
-    const host = typeof req.headers?.host === 'string' ? req.headers.host : '';
     const baseUrl = getBaseUrl(host);
-    const privateToken = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
-    const publicToken = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const privateToken = (process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN || '').trim();
+    const publicToken = (process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN || '').trim();
 
-    let products: SitemapItem[] = [];
-    let collections: SitemapItem[] = [];
-
-    if (privateToken || publicToken) {
-      const headers: Record<string, string> = {
-        'Content-Type': 'application/json',
-        Accept: 'application/json',
-      };
-
-      if (privateToken) {
-        headers['Shopify-Storefront-Private-Token'] = privateToken;
-      } else if (publicToken) {
-        headers['X-Shopify-Storefront-Access-Token'] = publicToken;
-      }
-
-      // Concurrently paginate products and collections
-      const [fetchedProducts, fetchedCollections] = await Promise.all([
-        fetchAllProducts(headers),
-        fetchAllCollections(headers),
-      ]);
-      products = fetchedProducts;
-      collections = fetchedCollections;
+    if (
+      privateToken.startsWith('shpat_') ||
+      privateToken.startsWith('shpca_') ||
+      publicToken.startsWith('shpat_') ||
+      publicToken.startsWith('shpca_')
+    ) {
+      sendSitemapError(
+        res,
+        500,
+        'Sitemap unavailable: storefront configuration is invalid.',
+        isPreview
+      );
+      return;
     }
 
-    const now = new Date().toISOString().split('T')[0];
+    if (!privateToken && !publicToken) {
+      sendSitemapError(
+        res,
+        503,
+        'Sitemap unavailable: storefront credentials are not configured.',
+        isPreview
+      );
+      return;
+    }
+
+    const headers: Record<string, string> = {
+      'Content-Type': 'application/json',
+      Accept: 'application/json',
+    };
+
+    if (privateToken) {
+      headers['Shopify-Storefront-Private-Token'] = privateToken;
+    } else {
+      headers['X-Shopify-Storefront-Access-Token'] = publicToken;
+    }
+
+    // Concurrently paginate products and collections
+    const [productsResult, collectionsResult] = await Promise.all([
+      fetchAllProducts(headers),
+      fetchAllCollections(headers),
+    ]);
+
+    if (productsResult.ok === false) {
+      sendSitemapError(res, productsResult.statusCode, productsResult.message, isPreview);
+      return;
+    }
+
+    if (collectionsResult.ok === false) {
+      sendSitemapError(res, collectionsResult.statusCode, collectionsResult.message, isPreview);
+      return;
+    }
+
+    const products = productsResult.items;
+    const collections = collectionsResult.items;
 
     const urls: { loc: string; lastmod?: string; changefreq: string; priority: string }[] = [
       {
         loc: `${baseUrl}/`,
-        lastmod: now,
         changefreq: 'daily',
         priority: '1.0',
       },
@@ -357,9 +584,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     for (const c of collections) {
       if (c.handle) {
+        const lastmod = formatValidSitemapDate(c.updatedAt);
         urls.push({
           loc: `${baseUrl}/collections/${encodeURIComponent(c.handle)}`,
-          lastmod: c.updatedAt ? c.updatedAt.split('T')[0] : now,
+          ...(lastmod ? { lastmod } : {}),
           changefreq: 'weekly',
           priority: '0.8',
         });
@@ -368,9 +596,10 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
 
     for (const p of products) {
       if (p.handle) {
+        const lastmod = formatValidSitemapDate(p.updatedAt);
         urls.push({
           loc: `${baseUrl}/products/${encodeURIComponent(p.handle)}`,
-          lastmod: p.updatedAt ? p.updatedAt.split('T')[0] : now,
+          ...(lastmod ? { lastmod } : {}),
           changefreq: 'weekly',
           priority: '0.9',
         });
@@ -381,27 +610,32 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const xml = `<?xml version="1.0" encoding="UTF-8"?>
 <urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9">
 ${urls
-  .map(
-    (u) => `  <url>
-    <loc>${escapeXml(u.loc)}</loc>
-    ${u.lastmod ? `<lastmod>${escapeXml(u.lastmod)}</lastmod>` : ''}
-    <changefreq>${escapeXml(u.changefreq)}</changefreq>
-    <priority>${escapeXml(u.priority)}</priority>
-  </url>`
-  )
+  .map((u) => {
+    const lines = [
+      '  <url>',
+      `    <loc>${escapeXml(u.loc)}</loc>`,
+      ...(u.lastmod ? [`    <lastmod>${escapeXml(u.lastmod)}</lastmod>`] : []),
+      `    <changefreq>${escapeXml(u.changefreq)}</changefreq>`,
+      `    <priority>${escapeXml(u.priority)}</priority>`,
+      '  </url>',
+    ];
+    return lines.join('\n');
+  })
   .join('\n')}
 </urlset>`;
 
     res.statusCode = 200;
     res.setHeader('Content-Type', 'application/xml; charset=utf-8');
-    res.setHeader('Cache-Control', 'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400');
+    res.setHeader(
+      'Cache-Control',
+      'public, max-age=3600, s-maxage=86400, stale-while-revalidate=86400'
+    );
+    if (isPreview) {
+      res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+    }
     res.end(xml);
   } catch (err: any) {
     console.error('[Sitemap Handler Error]:', err);
-    if (!res.headersSent) {
-      res.statusCode = 500;
-      res.setHeader('Content-Type', 'text/plain; charset=utf-8');
-      res.end('Error generating sitemap');
-    }
+    sendSitemapError(res, 500, 'Sitemap unavailable: internal error.', isPreview);
   }
 }
