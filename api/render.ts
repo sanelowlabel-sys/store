@@ -477,7 +477,8 @@ export function getProductionAssetTags(): { scriptTag: string; styleTag: string 
 export interface RenderHtmlOptions {
   title: string;
   description: string;
-  canonicalUrl: string;
+  canonicalUrl?: string;
+  forceNoIndex?: boolean;
   ogType?: 'website' | 'product';
   ogImage?: string;
   host?: string;
@@ -491,6 +492,7 @@ export function renderFullHtmlDocument(options: RenderHtmlOptions): string {
     title,
     description,
     canonicalUrl,
+    forceNoIndex = false,
     ogType = 'website',
     ogImage,
     host,
@@ -500,11 +502,19 @@ export function renderFullHtmlDocument(options: RenderHtmlOptions): string {
   } = options;
   const resolvedOgImage = ogImage ?? `${getBaseUrl(host)}/sanelow-logo.jpg`;
 
-  const { metaTag: robotsMeta } = getRobotsDirective(host);
+  const robotsMeta = forceNoIndex
+    ? '<meta name="robots" content="noindex, nofollow" />'
+    : getRobotsDirective(host).metaTag;
   const cleanTitle = escapeHtml(title);
   const cleanDesc = escapeHtml(description);
-  const cleanCanonical = escapeHtml(canonicalUrl);
+  const cleanCanonical = canonicalUrl ? escapeHtml(canonicalUrl) : '';
   const cleanOgImage = escapeHtml(resolvedOgImage);
+  const canonicalMetaTag = cleanCanonical
+    ? `\n    <link rel="canonical" href="${cleanCanonical}" />`
+    : '';
+  const ogUrlMetaTag = cleanCanonical
+    ? `\n    <meta property="og:url" content="${cleanCanonical}" />`
+    : '';
 
   const jsonLdScripts = jsonLd
     .map((data) => `    <script type="application/ld+json">\n${serializeJsonLd(data)}\n    </script>`)
@@ -522,16 +532,14 @@ export function renderFullHtmlDocument(options: RenderHtmlOptions): string {
     <meta charset="UTF-8" />
     <meta name="viewport" content="width=device-width, initial-scale=1.0" />
     <title>${cleanTitle}</title>
-    <meta name="description" content="${cleanDesc}" />
-    <link rel="canonical" href="${cleanCanonical}" />
+    <meta name="description" content="${cleanDesc}" />${canonicalMetaTag}
     ${robotsMeta}
     
     <!-- OpenGraph Social Sharing -->
     <meta property="og:site_name" content="Sanelow Merchant Store" />
     <meta property="og:type" content="${ogType}" />
     <meta property="og:title" content="${cleanTitle}" />
-    <meta property="og:description" content="${cleanDesc}" />
-    <meta property="og:url" content="${cleanCanonical}" />
+    <meta property="og:description" content="${cleanDesc}" />${ogUrlMetaTag}
     <meta property="og:image" content="${cleanOgImage}" />
     
     <!-- Twitter Cards -->
@@ -718,7 +726,90 @@ async function executeShopifyQuery(operationName: string, variables: Record<stri
   }
 
   const json = await res.json();
-  return { configured: true, data: json.data, errors: json.errors };
+  const isJsonObject = Boolean(json && typeof json === 'object' && !Array.isArray(json));
+  return {
+    configured: true,
+    data: isJsonObject ? json.data : null,
+    errors: isJsonObject ? json.errors : undefined,
+  };
+}
+
+type ShopifyResourceResolution<T = Record<string, any>> =
+  | { status: 'ok'; resource: T }
+  | { status: 'not-found' }
+  | { status: 'unavailable' };
+
+function resolveShopifyResource<T = Record<string, any>>(
+  result: {
+    configured?: boolean;
+    data?: unknown;
+    status?: number;
+    errors?: unknown;
+  },
+  field: 'product' | 'collection'
+): ShopifyResourceResolution<T> {
+  if (!result.configured) return { status: 'unavailable' };
+  if (typeof result.status === 'number' && result.status > 0) {
+    return { status: 'unavailable' };
+  }
+  if (Array.isArray(result.errors) ? result.errors.length > 0 : Boolean(result.errors)) {
+    return { status: 'unavailable' };
+  }
+  if (!result.data || typeof result.data !== 'object' || Array.isArray(result.data)) {
+    return { status: 'unavailable' };
+  }
+  if (!Object.prototype.hasOwnProperty.call(result.data, field)) {
+    return { status: 'unavailable' };
+  }
+
+  const value = (result.data as Record<string, unknown>)[field];
+  if (value === null) {
+    return { status: 'not-found' };
+  }
+  if (typeof value !== 'object' || Array.isArray(value)) {
+    return { status: 'unavailable' };
+  }
+
+  return { status: 'ok', resource: value as T };
+}
+
+function sendTemporaryUnavailableResponse(
+  res: ServerResponse,
+  host: string | undefined,
+  resourceType: 'product' | 'collection'
+) {
+  res.statusCode = 503;
+  res.setHeader('Content-Type', 'text/html; charset=utf-8');
+  res.setHeader('Cache-Control', 'no-store');
+  res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+
+  const unavailableHtml = `
+    <main class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center" aria-labelledby="temporarily-unavailable-heading">
+      <section class="max-w-md w-full space-y-5">
+        <span class="inline-block px-3 py-1 bg-amber-50 text-amber-800 font-mono text-xs font-bold rounded-lg border border-amber-200">503 — Temporarily Unavailable</span>
+        <h1 id="temporarily-unavailable-heading" class="text-2xl sm:text-3xl font-extrabold tracking-tight">Temporarily Unavailable</h1>
+        <p class="text-sm text-zinc-600 leading-relaxed">
+          This ${resourceType} page is temporarily unavailable while catalogue data cannot be retrieved. Please try again shortly or return to the storefront.
+        </p>
+        <div class="pt-2">
+          <a href="/" class="inline-block px-5 py-2.5 rounded-xl bg-black hover:bg-zinc-800 text-white font-semibold text-xs uppercase tracking-wider transition-colors">
+            Return to Storefront
+          </a>
+        </div>
+      </section>
+    </main>
+  `;
+
+  res.end(
+    renderFullHtmlDocument({
+      title: 'Temporarily Unavailable | Sanelow Merchant Store',
+      description:
+        'This storefront page is temporarily unavailable. Please try again shortly.',
+      forceNoIndex: true,
+      host,
+      bodyHtml: unavailableHtml,
+    })
+  );
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
@@ -728,43 +819,59 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     const baseUrl = getBaseUrl(host);
     const query = parsedUrl.query;
 
-    let type = query.type as string;
-    let handle = query.handle as string;
+    const rawType = typeof query.type === 'string' ? query.type.trim() : '';
+    const rawHandle = typeof query.handle === 'string' ? query.handle.trim() : '';
+
+    let type = rawType;
+    let handle = rawHandle;
 
     const pathname = parsedUrl.pathname || '/';
     if (!type) {
-      const productMatch = pathname.match(/^\/products\/([a-zA-Z0-9_\-]+)/);
+      const productMatch = pathname.match(/^\/products\/([a-zA-Z0-9_\-]+)\/?$/);
       if (productMatch) {
         type = 'product';
         handle = productMatch[1];
       } else {
-        const collectionMatch = pathname.match(/^\/collections\/([a-zA-Z0-9_\-]+)/);
+        const collectionMatch = pathname.match(/^\/collections\/([a-zA-Z0-9_\-]+)\/?$/);
         if (collectionMatch) {
           type = 'collection';
           handle = collectionMatch[1];
+        } else if (/^\/(?:gallery|lookbook)\/?$/.test(pathname)) {
+          type = 'gallery';
+        } else if (pathname === '/' || pathname === '/api/render') {
+          type = 'home';
+        } else {
+          type = 'not-found';
         }
       }
     }
 
     const robots = getRobotsDirective(host);
+    const hasValidHandle = /^[a-zA-Z0-9_\-]+$/.test(handle);
 
     // 1. PRODUCT PAGE SSR
-    if (type === 'product' && handle) {
+    if (type === 'product' && hasValidHandle) {
       try {
         const result = await executeShopifyQuery('GetProductByHandle', { handle });
-        const product = result.data?.product;
+        const resolution = resolveShopifyResource(result, 'product');
 
-        // Real HTTP 404 for nonexistent products
-        if (result.configured && !product) {
+        if (resolution.status === 'unavailable') {
+          sendTemporaryUnavailableResponse(res, host, 'product');
+          return;
+        }
+
+        // Real HTTP 404 only for explicit product: null without upstream errors
+        if (resolution.status === 'not-found') {
           res.statusCode = 404;
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
           res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 
           const notFoundHtml = `
-            <div class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center">
+            <main class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center" aria-labelledby="piece-not-found-heading">
               <div class="max-w-md w-full space-y-6">
                 <span class="inline-block px-3 py-1 bg-red-100 text-red-600 font-mono text-xs font-bold rounded-full">HTTP 404</span>
-                <h1 class="text-3xl font-black uppercase tracking-tight">Piece Not Found</h1>
+                <h1 id="piece-not-found-heading" class="text-3xl font-black uppercase tracking-tight">Piece Not Found</h1>
                 <p class="text-sm text-zinc-600 leading-relaxed">
                   The product requested ("${escapeHtml(handle)}") is not currently available in the active archive or does not exist on Shopify.
                 </p>
@@ -774,13 +881,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                   </a>
                 </div>
               </div>
-            </div>
+            </main>
           `;
 
           const fullDoc = renderFullHtmlDocument({
             title: 'Piece Not Found | Sanelow Merchant Store',
             description: 'The requested product is not available in the Sanelow catalogue.',
-            canonicalUrl: `${baseUrl}/products/${encodeURIComponent(handle)}`,
+            forceNoIndex: true,
             host,
             bodyHtml: notFoundHtml,
           });
@@ -789,98 +896,105 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           return;
         }
 
+        const product = resolution.resource;
+
         // Found Product -> Render 200 with truthful metadata & JSON-LD
-        if (product) {
-          const title = `${product.title} | Sanelow Merchant Store`;
-          const description = stripHtml(product.description || 'Authentic Sanelow merchandise piece.');
-          const canonicalUrl = `${baseUrl}/products/${product.handle}`;
-          const primaryImage = product.images?.edges?.[0]?.node?.url || `${baseUrl}/sanelow-logo.jpg`;
+        const title = `${product.title} | Sanelow Merchant Store`;
+        const description = stripHtml(product.description || 'Authentic Sanelow merchandise piece.');
+        const canonicalUrl = `${baseUrl}/products/${product.handle}`;
+        const primaryImage = product.images?.edges?.[0]?.node?.url || `${baseUrl}/sanelow-logo.jpg`;
 
-          const productJsonLd = generateProductSchema(product, baseUrl);
-          const breadcrumbsJsonLd = generateBreadcrumbSchema([
-            { name: 'Home', url: `${baseUrl}/` },
-            { name: 'Merch Catalogue', url: `${baseUrl}/#catalog` },
-            { name: product.title, url: canonicalUrl },
-          ]);
+        const productJsonLd = generateProductSchema(product, baseUrl);
+        const breadcrumbsJsonLd = generateBreadcrumbSchema([
+          { name: 'Home', url: `${baseUrl}/` },
+          { name: 'Merch Catalogue', url: `${baseUrl}/#catalog` },
+          { name: product.title, url: canonicalUrl },
+        ]);
 
-          const minPrice = product.priceRange?.minVariantPrice?.amount || '0.00';
-          const currency = product.priceRange?.minVariantPrice?.currencyCode || 'ZAR';
+        const minPrice = product.priceRange?.minVariantPrice?.amount || '0.00';
+        const currency = product.priceRange?.minVariantPrice?.currencyCode || 'ZAR';
 
-          const bodyHtml = `
-            <article class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
-              <nav aria-label="Breadcrumb" class="mb-6 text-xs font-mono text-zinc-500">
-                <ol class="flex items-center gap-2">
-                  <li><a href="/" class="hover:text-black">Home</a></li>
-                  <li>/</li>
-                  <li><a href="/#catalog" class="hover:text-black">Merch</a></li>
-                  <li>/</li>
-                  <li class="text-black font-bold" aria-current="page">${escapeHtml(product.title)}</li>
-                </ol>
-              </nav>
-              <div class="grid grid-cols-1 lg:grid-cols-2 gap-12">
-                <div class="relative aspect-[4/5] bg-zinc-100 rounded-2xl overflow-hidden border border-zinc-200">
-                  <img src="${escapeHtml(primaryImage)}" alt="${escapeHtml(product.title)}" class="w-full h-full object-cover" width="800" height="1000" />
+        const bodyHtml = `
+          <article class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
+            <nav aria-label="Breadcrumb" class="mb-6 text-xs font-mono text-zinc-500">
+              <ol class="flex items-center gap-2">
+                <li><a href="/" class="hover:text-black">Home</a></li>
+                <li>/</li>
+                <li><a href="/#catalog" class="hover:text-black">Merch</a></li>
+                <li>/</li>
+                <li class="text-black font-bold" aria-current="page">${escapeHtml(product.title)}</li>
+              </ol>
+            </nav>
+            <div class="grid grid-cols-1 lg:grid-cols-2 gap-12">
+              <div class="relative aspect-[4/5] bg-zinc-100 rounded-2xl overflow-hidden border border-zinc-200">
+                <img src="${escapeHtml(primaryImage)}" alt="${escapeHtml(product.title)}" class="w-full h-full object-cover" width="800" height="1000" />
+              </div>
+              <div class="space-y-6">
+                <div>
+                  <span class="text-xs font-mono font-bold text-red-600 uppercase tracking-wider">${escapeHtml(product.productType || 'Exclusive Piece')}</span>
+                  <h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight mt-1">${escapeHtml(product.title)}</h1>
+                  <p class="text-2xl font-black text-black mt-3">${escapeHtml(currency)} ${escapeHtml(minPrice)}</p>
                 </div>
-                <div class="space-y-6">
-                  <div>
-                    <span class="text-xs font-mono font-bold text-red-600 uppercase tracking-wider">${escapeHtml(product.productType || 'Exclusive Piece')}</span>
-                    <h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight mt-1">${escapeHtml(product.title)}</h1>
-                    <p class="text-2xl font-black text-black mt-3">${escapeHtml(currency)} ${escapeHtml(minPrice)}</p>
-                  </div>
-                  <div class="prose text-sm text-zinc-600 leading-relaxed">
-                    <p>${escapeHtml(description)}</p>
-                  </div>
-                  <div class="pt-4">
-                    <span class="inline-block px-3 py-1 rounded-full text-xs font-mono font-semibold ${product.availableForSale ? 'bg-emerald-100 text-emerald-800' : 'bg-zinc-200 text-zinc-700'}">
-                      ${product.availableForSale ? 'In stock' : 'Unavailable'}
-                    </span>
-                  </div>
+                <div class="prose text-sm text-zinc-600 leading-relaxed">
+                  <p>${escapeHtml(description)}</p>
+                </div>
+                <div class="pt-4">
+                  <span class="inline-block px-3 py-1 rounded-full text-xs font-mono font-semibold ${product.availableForSale ? 'bg-emerald-100 text-emerald-800' : 'bg-zinc-200 text-zinc-700'}">
+                    ${product.availableForSale ? 'In stock' : 'Unavailable'}
+                  </span>
                 </div>
               </div>
-            </article>
-          `;
+            </div>
+          </article>
+        `;
 
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.setHeader('X-Robots-Tag', robots.headerValue);
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('X-Robots-Tag', robots.headerValue);
 
-          const fullDoc = renderFullHtmlDocument({
-            title,
-            description,
-            canonicalUrl,
-            ogType: 'product',
-            ogImage: primaryImage,
-            host,
-            jsonLd: [productJsonLd, breadcrumbsJsonLd],
-            bodyHtml,
-            initialData: { type: 'product', product },
-          });
+        const fullDoc = renderFullHtmlDocument({
+          title,
+          description,
+          canonicalUrl,
+          ogType: 'product',
+          ogImage: primaryImage,
+          host,
+          jsonLd: [productJsonLd, breadcrumbsJsonLd],
+          bodyHtml,
+          initialData: { type: 'product', product },
+        });
 
-          res.end(fullDoc);
-          return;
-        }
+        res.end(fullDoc);
+        return;
       } catch {
-        // Fall through to default template on network failure
+        sendTemporaryUnavailableResponse(res, host, 'product');
+        return;
       }
     }
 
     // 2. COLLECTION PAGE SSR
-    if (type === 'collection' && handle) {
+    if (type === 'collection' && hasValidHandle) {
       try {
         const result = await executeShopifyQuery('GetCollectionByHandle', { handle });
-        const collection = result.data?.collection;
+        const resolution = resolveShopifyResource(result, 'collection');
 
-        // Real HTTP 404 for nonexistent collections
-        if (result.configured && !collection) {
+        if (resolution.status === 'unavailable') {
+          sendTemporaryUnavailableResponse(res, host, 'collection');
+          return;
+        }
+
+        // Real HTTP 404 only for explicit collection: null without upstream errors
+        if (resolution.status === 'not-found') {
           res.statusCode = 404;
           res.setHeader('Content-Type', 'text/html; charset=utf-8');
+          res.setHeader('Cache-Control', 'no-store');
           res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 
           const notFoundHtml = `
-            <div class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center">
+            <main class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center" aria-labelledby="collection-not-found-heading">
               <div class="max-w-md w-full space-y-6">
                 <span class="inline-block px-3 py-1 bg-red-100 text-red-600 font-mono text-xs font-bold rounded-full">HTTP 404</span>
-                <h1 class="text-3xl font-black uppercase tracking-tight">Collection Not Found</h1>
+                <h1 id="collection-not-found-heading" class="text-3xl font-black uppercase tracking-tight">Collection Not Found</h1>
                 <p class="text-sm text-zinc-600 leading-relaxed">
                   The collection requested ("${escapeHtml(handle)}") is not currently available or does not exist on Shopify.
                 </p>
@@ -890,13 +1004,13 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                   </a>
                 </div>
               </div>
-            </div>
+            </main>
           `;
 
           const fullDoc = renderFullHtmlDocument({
             title: 'Collection Not Found | Sanelow Merchant Store',
             description: 'The requested collection does not exist.',
-            canonicalUrl: `${baseUrl}/collections/${encodeURIComponent(handle)}`,
+            forceNoIndex: true,
             host,
             bodyHtml: notFoundHtml,
           });
@@ -905,81 +1019,82 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           return;
         }
 
-        if (collection) {
-          const title = `${collection.title} | Sanelow Merchant Store`;
-          const description = stripHtml(collection.description || 'Exclusive Sanelow collection pieces.');
-          const canonicalUrl = `${baseUrl}/collections/${collection.handle}`;
-          const primaryImage = collection.image?.url || `${baseUrl}/sanelow-logo.jpg`;
+        const collection = resolution.resource;
 
-          const collectionJsonLd = generateCollectionSchema(collection, baseUrl);
-          const breadcrumbsJsonLd = generateBreadcrumbSchema([
-            { name: 'Home', url: `${baseUrl}/` },
-            { name: 'Collections', url: `${baseUrl}/#catalog` },
-            { name: collection.title, url: canonicalUrl },
-          ]);
+        const title = `${collection.title} | Sanelow Merchant Store`;
+        const description = stripHtml(collection.description || 'Exclusive Sanelow collection pieces.');
+        const canonicalUrl = `${baseUrl}/collections/${collection.handle}`;
+        const primaryImage = collection.image?.url || `${baseUrl}/sanelow-logo.jpg`;
 
-          const products = collection.products?.edges?.map((e: any) => e.node) || [];
+        const collectionJsonLd = generateCollectionSchema(collection, baseUrl);
+        const breadcrumbsJsonLd = generateBreadcrumbSchema([
+          { name: 'Home', url: `${baseUrl}/` },
+          { name: 'Collections', url: `${baseUrl}/#catalog` },
+          { name: collection.title, url: canonicalUrl },
+        ]);
 
-          const bodyHtml = `
-            <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
-              <nav aria-label="Breadcrumb" class="mb-6 text-xs font-mono text-zinc-500">
-                <ol class="flex items-center gap-2">
-                  <li><a href="/" class="hover:text-black">Home</a></li>
-                  <li>/</li>
-                  <li><a href="/#catalog" class="hover:text-black">Collections</a></li>
-                  <li>/</li>
-                  <li class="text-black font-bold" aria-current="page">${escapeHtml(collection.title)}</li>
-                </ol>
-              </nav>
-              <div class="border-b border-zinc-200 pb-8 mb-8">
-                <h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight">${escapeHtml(collection.title)}</h1>
-                <p class="text-sm text-zinc-600 mt-2 max-w-2xl">${escapeHtml(description)}</p>
-              </div>
-              <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
-                ${products
-                  .map(
-                    (prod: any) => `
-                  <div class="rounded-2xl border border-zinc-200 p-4 flex flex-col justify-between">
-                    <a href="/products/${escapeHtml(prod.handle)}" class="group block">
-                      <div class="aspect-[4/5] bg-zinc-100 rounded-xl overflow-hidden mb-3">
-                        <img src="${escapeHtml(prod.images?.edges?.[0]?.node?.url || primaryImage)}" alt="${escapeHtml(prod.title)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform" loading="lazy" />
-                      </div>
-                      <h2 class="text-sm font-black text-black group-hover:text-red-600 transition-colors">${escapeHtml(prod.title)}</h2>
-                    </a>
-                    <p class="text-xs font-mono font-bold mt-2">${escapeHtml(prod.priceRange?.minVariantPrice?.currencyCode || 'ZAR')} ${escapeHtml(prod.priceRange?.minVariantPrice?.amount || '0.00')}</p>
-                  </div>
-                `
-                  )
-                  .join('')}
-              </div>
-            </section>
-          `;
+        const products = collection.products?.edges?.map((e: any) => e.node) || [];
 
-          res.statusCode = 200;
-          res.setHeader('Content-Type', 'text/html; charset=utf-8');
-          res.setHeader('X-Robots-Tag', robots.headerValue);
+        const bodyHtml = `
+          <section class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
+            <nav aria-label="Breadcrumb" class="mb-6 text-xs font-mono text-zinc-500">
+              <ol class="flex items-center gap-2">
+                <li><a href="/" class="hover:text-black">Home</a></li>
+                <li>/</li>
+                <li><a href="/#catalog" class="hover:text-black">Collections</a></li>
+                <li>/</li>
+                <li class="text-black font-bold" aria-current="page">${escapeHtml(collection.title)}</li>
+              </ol>
+            </nav>
+            <div class="border-b border-zinc-200 pb-8 mb-8">
+              <h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight">${escapeHtml(collection.title)}</h1>
+              <p class="text-sm text-zinc-600 mt-2 max-w-2xl">${escapeHtml(description)}</p>
+            </div>
+            <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6">
+              ${products
+                .map(
+                  (prod: any) => `
+                <div class="rounded-2xl border border-zinc-200 p-4 flex flex-col justify-between">
+                  <a href="/products/${escapeHtml(prod.handle)}" class="group block">
+                    <div class="aspect-[4/5] bg-zinc-100 rounded-xl overflow-hidden mb-3">
+                      <img src="${escapeHtml(prod.images?.edges?.[0]?.node?.url || primaryImage)}" alt="${escapeHtml(prod.title)}" class="w-full h-full object-cover group-hover:scale-105 transition-transform" loading="lazy" />
+                    </div>
+                    <h2 class="text-sm font-black text-black group-hover:text-red-600 transition-colors">${escapeHtml(prod.title)}</h2>
+                  </a>
+                  <p class="text-xs font-mono font-bold mt-2">${escapeHtml(prod.priceRange?.minVariantPrice?.currencyCode || 'ZAR')} ${escapeHtml(prod.priceRange?.minVariantPrice?.amount || '0.00')}</p>
+                </div>
+              `
+                )
+                .join('')}
+            </div>
+          </section>
+        `;
 
-          const fullDoc = renderFullHtmlDocument({
-            title,
-            description,
-            canonicalUrl,
-            ogImage: primaryImage,
-            host,
-            jsonLd: [collectionJsonLd, breadcrumbsJsonLd],
-            bodyHtml,
-            initialData: { type: 'collection', collection },
-          });
+        res.statusCode = 200;
+        res.setHeader('Content-Type', 'text/html; charset=utf-8');
+        res.setHeader('X-Robots-Tag', robots.headerValue);
 
-          res.end(fullDoc);
-          return;
-        }
+        const fullDoc = renderFullHtmlDocument({
+          title,
+          description,
+          canonicalUrl,
+          ogImage: primaryImage,
+          host,
+          jsonLd: [collectionJsonLd, breadcrumbsJsonLd],
+          bodyHtml,
+          initialData: { type: 'collection', collection },
+        });
+
+        res.end(fullDoc);
+        return;
       } catch {
-        // Fall through
+        sendTemporaryUnavailableResponse(res, host, 'collection');
+        return;
       }
     }
 
     // 3. GALLERY PAGE SSR (/gallery & /lookbook alias)
-    if (type === 'gallery' || pathname === '/gallery' || pathname === '/lookbook') {
+    if (type === 'gallery' || (!rawType && /^\/(?:gallery|lookbook)\/?$/.test(pathname))) {
       const title = 'Gallery — Styling & Archive | Sanelow Merchant Store';
       const description =
         'AI-generated styling mockups showcasing curated apparel and merchandise styling concepts from the Sanelow collection.';
@@ -1030,29 +1145,66 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
-    // 4. DEFAULT / HOME PAGE SSR
-    const defaultTitle = 'Sanelow Merchant Store | Official Streetwear & Merch';
-    const defaultDesc =
-      'Official Sanelow merchandise store. Exclusive heavyweight hoodies, graphic tees, outerwear and accessories crafted in South Africa.';
-    const defaultCanonical = baseUrl;
+    // 4. EXPLICIT HOME PAGE SSR ONLY
+    if (type === 'home') {
+      const defaultTitle = 'Sanelow Merchant Store | Official Streetwear & Merch';
+      const defaultDesc =
+        'Official Sanelow merchandise store. Exclusive heavyweight hoodies, graphic tees, outerwear and accessories crafted in South Africa.';
+      const defaultCanonical = baseUrl;
 
-    res.statusCode = 200;
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('X-Robots-Tag', robots.headerValue);
+
+      const fullDoc = renderFullHtmlDocument({
+        title: defaultTitle,
+        description: defaultDesc,
+        canonicalUrl: defaultCanonical,
+        host,
+        jsonLd: [
+          generateOrganizationSchema(baseUrl),
+          generateWebSiteSchema(baseUrl),
+        ],
+        bodyHtml: '<div id="app-loading-placeholder"></div>',
+      });
+
+      res.end(fullDoc);
+      return;
+    }
+
+    // 5. TRUTHFUL 404 NOT FOUND FOR UNSUPPORTED ROUTES & UNKNOWN RENDER TYPES
+    res.statusCode = 404;
     res.setHeader('Content-Type', 'text/html; charset=utf-8');
-    res.setHeader('X-Robots-Tag', robots.headerValue);
+    res.setHeader('Cache-Control', 'no-store');
+    res.setHeader('X-Robots-Tag', 'noindex, nofollow');
 
-    const fullDoc = renderFullHtmlDocument({
-      title: defaultTitle,
-      description: defaultDesc,
-      canonicalUrl: defaultCanonical,
+    const notFoundBodyHtml = `
+      <main class="min-h-screen bg-white text-black flex flex-col items-center justify-center p-6 text-center" aria-labelledby="page-not-found-heading">
+        <section class="max-w-md w-full space-y-5">
+          <span class="inline-block px-3 py-1 bg-red-50 text-red-600 font-mono text-xs font-bold rounded-lg border border-red-200">404 — Not Found</span>
+          <h1 id="page-not-found-heading" class="text-2xl sm:text-3xl font-extrabold tracking-tight">Page Not Found</h1>
+          <p class="text-sm text-zinc-600 leading-relaxed">
+            The page requested does not exist on the Sanelow Merchant Store or may have moved.
+          </p>
+          <div class="pt-2">
+            <a href="/" class="inline-block px-5 py-2.5 rounded-xl bg-black hover:bg-zinc-800 text-white font-semibold text-xs uppercase tracking-wider transition-colors">
+              Return to Storefront
+            </a>
+          </div>
+        </section>
+      </main>
+    `;
+
+    const notFoundDoc = renderFullHtmlDocument({
+      title: 'Page Not Found | Sanelow Merchant Store',
+      description: 'The requested page does not exist on the Sanelow Merchant Store.',
+      forceNoIndex: true,
       host,
-      jsonLd: [
-        generateOrganizationSchema(baseUrl),
-        generateWebSiteSchema(baseUrl),
-      ],
-      bodyHtml: '<div id="app-loading-placeholder"></div>',
+      bodyHtml: notFoundBodyHtml,
+      initialData: { type: 'not-found' },
     });
 
-    res.end(fullDoc);
+    res.end(notFoundDoc);
   } catch (err: any) {
     try {
       res.statusCode = 500;
