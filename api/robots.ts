@@ -177,9 +177,10 @@ export function isPreviewDeployment(host?: string): boolean {
 }
 
 export default async function handler(req: IncomingMessage, res: ServerResponse) {
+  const host = typeof req.headers?.host === 'string' ? req.headers.host : '';
+  const isPreview = isPreviewDeployment(host);
+
   try {
-    const host = typeof req.headers?.host === 'string' ? req.headers.host : '';
-    const isPreview = isPreviewDeployment(host);
     const baseUrl = getBaseUrl(host);
 
     res.setHeader('Content-Type', 'text/plain; charset=utf-8');
@@ -218,6 +219,10 @@ Sitemap: ${baseUrl}/sitemap.xml
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'text/plain; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store');
+      if (isPreview) {
+        res.setHeader('X-Robots-Tag', 'noindex, nofollow');
+      }
       res.end('User-agent: *\nDisallow: /\n');
     }
   }
