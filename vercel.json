@@ -41,8 +41,32 @@
       "destination": "/api/webhook"
     },
     {
-      "source": "/((?!api/|.*\\.[\\w]+$).*)",
+      "source": "/",
       "destination": "/index"
+    },
+    {
+      "source": "/account",
+      "destination": "/index"
+    },
+    {
+      "source": "/account/orders",
+      "destination": "/index"
+    },
+    {
+      "source": "/account/orders/:orderId",
+      "destination": "/index"
+    },
+    {
+      "source": "/account/saved",
+      "destination": "/index"
+    },
+    {
+      "source": "/account/profile",
+      "destination": "/index"
+    },
+    {
+      "source": "/((?!api/|assets/|.*\\.[\\w]+$).*)",
+      "destination": "/api/render?type=not-found"
     }
   ]
 }
