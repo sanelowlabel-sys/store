@@ -220,28 +220,36 @@ describe('Shopify Proxy Security & Validation Tests', () => {
     process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = origToken;
   });
 
-  test('10. Vercel routing regex guarantees static assets and API routes work without hitting index.html fallback', () => {
-    const rewriteRule = vercelConfig.rewrites.find((r: any) => r.destination === '/index.html');
-    assert.ok(rewriteRule, 'Rewrite rule to index.html must exist');
+  test('10. Vercel routing regex guarantees static assets and API routes are excluded from catch-all while valid SPA routes target /index', () => {
+    const staleHtmlFallback = vercelConfig.rewrites.find((r: any) => r.destination === '/index.html');
+    assert.equal(staleHtmlFallback, undefined, 'Stale /index.html fallback must be removed');
+
+    const rootSpaRule = vercelConfig.rewrites.find((r: any) => r.source === '/');
+    assert.equal(rootSpaRule?.destination, '/index', 'Root / must rewrite to /index');
+
+    const notFoundRule = vercelConfig.rewrites.find(
+      (r: any) => r.destination === '/api/render?type=not-found'
+    );
+    assert.ok(notFoundRule, 'Unknown-route catch-all rewrite to /api/render?type=not-found must exist');
 
     // Parse the negative lookahead regex
-    const regex = new RegExp(`^${rewriteRule.source}$`);
+    const regex = new RegExp(`^${notFoundRule.source}$`);
 
-    // API routes must NOT be rewritten to index.html (reaches serverless function)
-    assert.equal(regex.test('/api/shopify'), false, '/api/shopify must NOT rewrite to index.html');
-    assert.equal(regex.test('/api/health'), false, '/api/health must NOT rewrite to index.html');
+    // API routes must NOT be rewritten to not-found SSR (reaches serverless function or native 404)
+    assert.equal(regex.test('/api/shopify'), false, '/api/shopify must NOT match catch-all');
+    assert.equal(regex.test('/api/health'), false, '/api/health must NOT match catch-all');
 
-    // Static assets with file extensions must NOT be rewritten to index.html
-    assert.equal(regex.test('/assets/index-D8abc123.js'), false, 'JS assets must NOT rewrite to index.html');
-    assert.equal(regex.test('/assets/style-A1b2c3.css'), false, 'CSS assets must NOT rewrite to index.html');
-    assert.equal(regex.test('/favicon.ico'), false, 'Favicon must NOT rewrite to index.html');
-    assert.equal(regex.test('/logo.svg'), false, 'SVG logo must NOT rewrite to index.html');
-    assert.equal(regex.test('/sanelow-hoodie.webp'), false, 'WebP image must NOT rewrite to index.html');
+    // Static assets in /assets/ or with file extensions must NOT be rewritten to not-found HTML
+    assert.equal(regex.test('/assets/index-D8abc123.js'), false, 'JS assets must NOT match catch-all');
+    assert.equal(regex.test('/assets/style-A1b2c3.css'), false, 'CSS assets must NOT match catch-all');
+    assert.equal(regex.test('/assets/missing'), false, 'Missing /assets/* paths must NOT match catch-all');
+    assert.equal(regex.test('/favicon.ico'), false, 'Favicon must NOT match catch-all');
+    assert.equal(regex.test('/logo.svg'), false, 'SVG logo must NOT match catch-all');
+    assert.equal(regex.test('/sanelow-hoodie.webp'), false, 'WebP image must NOT match catch-all');
 
-    // Client-side page routes MUST be rewritten to index.html for SPA routing
-    assert.equal(regex.test('/'), true, 'Root / must rewrite to index.html');
-    assert.equal(regex.test('/cart'), true, '/cart must rewrite to index.html');
-    assert.equal(regex.test('/products'), true, '/products must rewrite to index.html');
-    assert.equal(regex.test('/collections/outerwear'), true, '/collections/outerwear must rewrite to index.html');
+    // Unknown/unsupported page routes MUST match catch-all to return HTTP 404 via /api/render?type=not-found
+    assert.equal(regex.test('/__unknown-route-check__'), true, 'Unknown path must match catch-all');
+    assert.equal(regex.test('/products'), true, '/products without handle must match catch-all');
+    assert.equal(regex.test('/collections'), true, '/collections without handle must match catch-all');
   });
 });
