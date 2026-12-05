@@ -10050,25 +10050,27 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
           orderId: '%231089',
         });
 
-        // Malformed percent encoding never throws and never selects an order
+        // Malformed percent encoding never throws and resolves explicitly to not-found
         assert.doesNotThrow(() => parseUrlRoute('/account/orders/%E0%A4%A'));
         assert.equal(parseUrlRoute('/account/orders/%E0%A4%A').orderId, undefined);
+        assert.equal(parseUrlRoute('/account/orders/%E0%A4%A').view, 'not-found');
         assert.doesNotThrow(() => parseUrlRoute('/account/orders/%ZZ'));
         assert.equal(parseUrlRoute('/account/orders/%ZZ').orderId, undefined);
+        assert.equal(parseUrlRoute('/account/orders/%ZZ').view, 'not-found');
 
         // Raw extra segments / unencoded slashes do NOT truncate gid:// or select 1001
         assert.equal(parseUrlRoute('/account/orders/1001/extra').orderId, undefined);
-        assert.equal(parseUrlRoute('/account/orders/1001/extra').view, 'home');
+        assert.equal(parseUrlRoute('/account/orders/1001/extra').view, 'not-found');
         assert.equal(parseUrlRoute('/account/orders/gid://shopify/Order/1001').orderId, undefined);
-        assert.equal(parseUrlRoute('/account/orders/gid://shopify/Order/1001').view, 'home');
+        assert.equal(parseUrlRoute('/account/orders/gid://shopify/Order/1001').view, 'not-found');
 
-        // Prefix collisions rejected cleanly
-        assert.deepEqual(parseUrlRoute('/account/orders-extra'), { view: 'home' });
-        assert.deepEqual(parseUrlRoute('/account/unknown'), { view: 'home' });
-        assert.deepEqual(parseUrlRoute('/account/profile-fake'), { view: 'home' });
-        assert.deepEqual(parseUrlRoute('/products/classic-tee/extra'), { view: 'home' });
-        assert.deepEqual(parseUrlRoute('/collections/drop-26/extra'), { view: 'home' });
-        assert.deepEqual(parseUrlRoute('/gallery-fake'), { view: 'home' });
+        // Prefix collisions rejected cleanly as not-found
+        assert.deepEqual(parseUrlRoute('/account/orders-extra'), { view: 'not-found' });
+        assert.deepEqual(parseUrlRoute('/account/unknown'), { view: 'not-found' });
+        assert.deepEqual(parseUrlRoute('/account/profile-fake'), { view: 'not-found' });
+        assert.deepEqual(parseUrlRoute('/products/classic-tee/extra'), { view: 'not-found' });
+        assert.deepEqual(parseUrlRoute('/collections/drop-26/extra'), { view: 'not-found' });
+        assert.deepEqual(parseUrlRoute('/gallery-fake'), { view: 'not-found' });
 
         // Existing valid routes preserved
         assert.deepEqual(parseUrlRoute('/account'), { view: 'account', accountSection: 'overview' });
