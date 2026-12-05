@@ -16,11 +16,16 @@ import { CustomerPortalModal } from './components/CustomerPortalModal';
 import { CustomerDashboard } from './components/CustomerDashboard';
 import {
   type RouteState,
+  type ClientRobotsContext,
   parseUrlRoute,
   bindBrowserPopState,
   buildOrderDetailPath,
+  detectClientRobotsContext,
+  resolveClientRobotsDirective,
+  setDocumentRobotsMeta,
 } from './lib/routes';
 import { GalleryPage } from './components/GalleryPage';
+import { NotFoundPage } from './components/NotFoundPage';
 import { MerchLoader, MerchProductSkeleton } from './components/MerchLoader';
 import { ShopifySetupBanner } from './components/ShopifySetupBanner';
 import {
@@ -134,7 +139,21 @@ export default function App() {
   const [activeProductPage, setActiveProductPage] = useState<Product | null>(null);
   const [activeCollectionPage, setActiveCollectionPage] = useState<ShopifyCollection | null>(null);
   const [pageLoading, setPageLoading] = useState(false);
-  const [pageNotFound, setPageNotFound] = useState(false);
+  const [pageNotFound, setPageNotFound] = useState(() => parseUrlRoute().view === 'not-found');
+  const clientRobotsContextRef = useRef<ClientRobotsContext | null>(null);
+  if (!clientRobotsContextRef.current && typeof document !== 'undefined') {
+    const initialRobotsEl = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
+    const initialData = (window as unknown as { __INITIAL_DATA__?: { type?: string } }).__INITIAL_DATA__;
+    const hasServerIndexablePayload =
+      initialData?.type === 'product' ||
+      initialData?.type === 'collection' ||
+      initialData?.type === 'gallery';
+    clientRobotsContextRef.current = detectClientRobotsContext(
+      window.location.hostname,
+      initialRobotsEl?.content,
+      hasServerIndexablePayload
+    );
+  }
 
   // Live Shopify Storefront State
   const [products, setProducts] = useState<Product[]>([]);
@@ -310,7 +329,8 @@ export default function App() {
 
   // URL Navigation helper & browser Back/Forward synchronization
   const navigateTo = useCallback((path: string) => {
-    if (window.location.pathname !== path) {
+    const currentFullPath = `${window.location.pathname}${window.location.search}`;
+    if (currentFullPath !== path) {
       window.history.pushState({}, '', path);
     }
     window.scrollTo({ top: 0, left: 0, behavior: 'instant' as ScrollBehavior });
@@ -441,79 +461,110 @@ export default function App() {
 
   // Handle route change and load specific page data
   useEffect(() => {
+    let isCancelled = false;
     // Dismiss any active quick preview modal when navigating
     setSelectedProduct(null);
+
+    const applyRouteRobots = (view: RouteState['view'], isNotFoundFlag: boolean) => {
+      const robotsCtx = clientRobotsContextRef.current || {
+        isPreview: false,
+        baselineContent: null,
+      };
+      const directive = resolveClientRobotsDirective(
+        { view, pageNotFound: isNotFoundFlag },
+        robotsCtx
+      );
+      if (directive) {
+        const createIfMissing =
+          view === 'not-found' ||
+          view === 'account' ||
+          isNotFoundFlag ||
+          robotsCtx.isPreview;
+        setDocumentRobotsMeta(directive, createIfMissing);
+      }
+    };
 
     if (route.view === 'product' && route.handle) {
       const matchingLocal = products.find((p) => p.handle === route.handle);
       if (matchingLocal) {
         setActiveProductPage(matchingLocal);
+        setActiveCollectionPage(null);
+        setPageLoading(false);
         setPageNotFound(false);
         document.title = `${matchingLocal.title} | Sanelow Merchant Store`;
+        applyRouteRobots('product', false);
       } else {
         setPageLoading(true);
         fetchProductByHandle(route.handle).then((res) => {
+          if (isCancelled) return;
           setPageLoading(false);
           if (res.product) {
             setActiveProductPage(res.product);
+            setActiveCollectionPage(null);
             setPageNotFound(false);
             document.title = `${res.product.title} | Sanelow Merchant Store`;
+            applyRouteRobots('product', false);
           } else {
             setActiveProductPage(null);
+            setActiveCollectionPage(null);
             setPageNotFound(true);
             document.title = 'Piece Not Found | Sanelow Merchant Store';
+            applyRouteRobots('product', true);
           }
         });
       }
     } else if (route.view === 'collection' && route.handle) {
       setPageLoading(true);
       fetchCollectionByHandle(route.handle).then((res) => {
+        if (isCancelled) return;
         setPageLoading(false);
         if (res.collection) {
           setActiveCollectionPage(res.collection);
+          setActiveProductPage(null);
           setPageNotFound(false);
           document.title = `${res.collection.title} | Sanelow Merchant Store`;
+          applyRouteRobots('collection', false);
         } else {
           setActiveCollectionPage(null);
+          setActiveProductPage(null);
           setPageNotFound(true);
           document.title = 'Collection Not Found | Sanelow Merchant Store';
+          applyRouteRobots('collection', true);
         }
       });
     } else if (route.view === 'gallery' || (route.view as string) === 'lookbook') {
       setActiveProductPage(null);
       setActiveCollectionPage(null);
+      setPageLoading(false);
       setPageNotFound(false);
       document.title = 'Gallery — Styling & Archive | Sanelow Merchant Store';
-
-      const metaRobots = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
-      if (metaRobots) {
-        metaRobots.content = 'index, follow';
-      }
+      applyRouteRobots('gallery', false);
     } else if (route.view === 'account') {
       setActiveProductPage(null);
       setActiveCollectionPage(null);
+      setPageLoading(false);
       setPageNotFound(false);
       document.title = 'Customer Account & Orders | Sanelow Merchant Store';
-
-      // Exclude customer account views from search indexing
-      let metaRobots = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
-      if (!metaRobots) {
-        metaRobots = document.createElement('meta');
-        metaRobots.name = 'robots';
-        document.head.appendChild(metaRobots);
-      }
-      metaRobots.content = 'noindex, nofollow';
-    } else {
+      applyRouteRobots('account', false);
+    } else if (route.view === 'not-found') {
       setActiveProductPage(null);
       setActiveCollectionPage(null);
+      setPageLoading(false);
+      setPageNotFound(true);
+      document.title = 'Page Not Found | Sanelow Merchant Store';
+      applyRouteRobots('not-found', true);
+    } else if (route.view === 'home') {
+      setActiveProductPage(null);
+      setActiveCollectionPage(null);
+      setPageLoading(false);
       setPageNotFound(false);
       document.title = 'Sanelow Merchant Store | Official Streetwear & Merch';
-
-      const metaRobots = document.querySelector('meta[name="robots"]') as HTMLMetaElement | null;
-      if (metaRobots) {
-        metaRobots.content = 'index, follow';
-      }
+      applyRouteRobots('home', false);
     }
+
+    return () => {
+      isCancelled = true;
+    };
   }, [route, products]);
 
   // Initial load
@@ -920,7 +971,12 @@ export default function App() {
         </main>
       )}
 
-      {/* ROUTE 5: Homepage Catalogue */}
+      {/* ROUTE 5: Explicit Unknown Route 404 Not Found View */}
+      {route.view === 'not-found' && (
+        <NotFoundPage onReturnToStorefront={() => navigateTo('/')} />
+      )}
+
+      {/* ROUTE 6: Homepage Catalogue */}
       {route.view === 'home' && (
         <>
           {/* Hero Banner */}
