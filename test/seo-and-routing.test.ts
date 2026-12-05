@@ -26,6 +26,17 @@ import robotsHandler, {
 } from '../api/robots';
 import { getTrustedSiteUrl } from '../api/auth';
 import vercelConfig from '../vercel.json';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  parseUrlRoute,
+  bindBrowserPopState,
+  buildOrderDetailPath,
+  detectClientRobotsContext,
+  resolveClientRobotsDirective,
+  setDocumentRobotsMeta,
+} from '../src/lib/routes';
+import { NotFoundPage } from '../src/components/NotFoundPage';
 
 // Helper to create a mock HTTP request and response
 function createMockHttp({
@@ -390,8 +401,16 @@ describe('Technical SEO, Structured Data & Routing Tests', () => {
     const collectionRule = vercelConfig.rewrites.find((r: any) => r.source === '/collections/:handle');
     assert.equal(collectionRule?.destination, '/api/render?type=collection&handle=:handle');
 
-    const spaFallback = vercelConfig.rewrites.find((r: any) => r.destination === '/index.html');
-    assert.ok(spaFallback, 'SPA fallback to /index.html must exist');
+    const rootSpaRule = vercelConfig.rewrites.find((r: any) => r.source === '/');
+    assert.equal(rootSpaRule?.destination, '/index');
+
+    const staleHtmlFallback = vercelConfig.rewrites.find((r: any) => r.destination === '/index.html');
+    assert.equal(staleHtmlFallback, undefined);
+
+    const notFoundCatchAll = vercelConfig.rewrites.find(
+      (r: any) => r.destination === '/api/render?type=not-found'
+    );
+    assert.ok(notFoundCatchAll, 'Unknown-route catch-all to /api/render?type=not-found must exist');
   });
 
   test('13. render handler serves homepage SSR with 200 and Organization/WebSite schema', async () => {
@@ -1593,4 +1612,781 @@ describe('Pass 2: Robots & Sitemap Ownership, Preview Safety & Truthful Failure 
     );
   });
 });
+
+describe('Pass 3: Truthful Unknown-Route Handling (Client, Server & Rewrites)', () => {
+  const PREVIEW_HOST = 'store-git-recovery-design-review-sanelows-projects.vercel.app';
+  const PROD_HOST = 'shop.sanelowmusiclabel.co.za';
+  const PROD_ORIGIN = 'https://shop.sanelowmusiclabel.co.za';
+
+  test('27. Client route parser matches homepage explicitly and preserves every supported route without unknown fallback to home', () => {
+    // Explicit homepage + query/hash
+    assert.deepEqual(parseUrlRoute('/'), { view: 'home' });
+    assert.deepEqual(parseUrlRoute('/?q=hoodie'), { view: 'home' });
+    assert.deepEqual(parseUrlRoute('/#catalogue'), { view: 'home' });
+
+    // Supported routes & aliases + trailing slashes
+    assert.deepEqual(parseUrlRoute('/gallery'), { view: 'gallery' });
+    assert.deepEqual(parseUrlRoute('/gallery/'), { view: 'gallery' });
+    assert.deepEqual(parseUrlRoute('/lookbook'), { view: 'gallery' });
+    assert.deepEqual(parseUrlRoute('/lookbook/'), { view: 'gallery' });
+    assert.deepEqual(parseUrlRoute('/products/heavyweight-hoodie'), {
+      view: 'product',
+      handle: 'heavyweight-hoodie',
+    });
+    assert.deepEqual(parseUrlRoute('/products/heavyweight-hoodie/?variant=1'), {
+      view: 'product',
+      handle: 'heavyweight-hoodie',
+    });
+    assert.deepEqual(parseUrlRoute('/collections/drop-26'), {
+      view: 'collection',
+      handle: 'drop-26',
+    });
+    assert.deepEqual(parseUrlRoute('/collections/drop-26/'), {
+      view: 'collection',
+      handle: 'drop-26',
+    });
+    assert.deepEqual(parseUrlRoute('/account'), { view: 'account', accountSection: 'overview' });
+    assert.deepEqual(parseUrlRoute('/account/'), { view: 'account', accountSection: 'overview' });
+    assert.deepEqual(parseUrlRoute('/account/orders'), { view: 'account', accountSection: 'orders' });
+    assert.deepEqual(parseUrlRoute('/account/orders/'), { view: 'account', accountSection: 'orders' });
+    assert.deepEqual(parseUrlRoute('/account/saved'), { view: 'account', accountSection: 'saved' });
+    assert.deepEqual(parseUrlRoute('/account/saved/'), { view: 'account', accountSection: 'saved' });
+    assert.deepEqual(parseUrlRoute('/account/profile'), { view: 'account', accountSection: 'profile' });
+    assert.deepEqual(parseUrlRoute('/account/profile/'), { view: 'account', accountSection: 'profile' });
+
+    // Encoded order GIDs, dotted order IDs, and single decodeURIComponent preservation
+    const encodedGid = buildOrderDetailPath('gid://shopify/Order/1089');
+    assert.deepEqual(parseUrlRoute(encodedGid), {
+      view: 'account',
+      accountSection: 'order-detail',
+      orderId: 'gid://shopify/Order/1089',
+    });
+    assert.deepEqual(parseUrlRoute('/account/orders/order.1089'), {
+      view: 'account',
+      accountSection: 'order-detail',
+      orderId: 'order.1089',
+    });
+    assert.deepEqual(parseUrlRoute('/account/orders/order.1089?tab=items'), {
+      view: 'account',
+      accountSection: 'order-detail',
+      orderId: 'order.1089',
+    });
+    assert.deepEqual(parseUrlRoute('/account/orders/%25231089'), {
+      view: 'account',
+      accountSection: 'order-detail',
+      orderId: '%231089',
+    });
+
+    // Unknown, extra-segment, malformed, and prefix-collision paths must ALL become 'not-found'
+    const unsupportedPaths = [
+      '/__unknown-route-check__',
+      '/__unknown-route-check__?utm_source=test',
+      '/__unknown-route-check__/#top',
+      '/unknown/nested/route',
+      '/products',
+      '/products/',
+      '/products/heavyweight-hoodie/extra',
+      '/products/bad%20handle',
+      '/collections',
+      '/collections/',
+      '/collections/drop-26/extra',
+      '/gallery/extra',
+      '/gallery-fake',
+      '/lookbook/extra',
+      '/account/unknown',
+      '/account/orders-extra',
+      '/account/profile-fake',
+      '/account/orders/1001/extra',
+      '/account/orders/gid://shopify/Order/1001',
+      '/account/orders/%E0%A4%A',
+      '/account/orders/%ZZ',
+      '/account/orders/%20',
+      '/account/orders//',
+      '',
+      'no-leading-slash',
+    ];
+
+    for (const candidate of unsupportedPaths) {
+      assert.deepEqual(
+        parseUrlRoute(candidate),
+        { view: 'not-found' },
+        `Unsupported path must parse to not-found, not home: ${JSON.stringify(candidate)}`
+      );
+    }
+  });
+
+  test('28. NotFoundPage renders accessible heading/landmark and Return to Storefront triggers navigation & popstate transitions cleanly', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(NotFoundPage, { onReturnToStorefront: () => {} })
+    );
+    assert.match(html, /<main[^>]*aria-labelledby="page-not-found-heading"/);
+    assert.match(html, /<h1[^>]*id="page-not-found-heading"[^>]*>Page Not Found<\/h1>/);
+    assert.match(html, /<button[^>]*type="button"[^>]*>[\s\S]*Return to Storefront[\s\S]*<\/button>/);
+
+    // Popstate Back/Forward transitions across unknown URL -> home -> order detail -> unknown URL
+    const listeners = new Set<() => void>();
+    const fakeWin = {
+      location: { pathname: '/__unknown-route-check__' } as Location,
+      addEventListener: (ev: string, fn: () => void) => {
+        if (ev === 'popstate') listeners.add(fn);
+      },
+      removeEventListener: (ev: string, fn: () => void) => {
+        if (ev === 'popstate') listeners.delete(fn);
+      },
+    };
+    const seen: ReturnType<typeof parseUrlRoute>[] = [];
+    const unbind = bindBrowserPopState((r) => seen.push(r), fakeWin);
+
+    for (const fn of listeners) fn();
+    fakeWin.location = { pathname: '/' } as Location;
+    for (const fn of listeners) fn();
+    fakeWin.location = { pathname: '/__unknown-route-check__' } as Location;
+    for (const fn of listeners) fn();
+    fakeWin.location = { pathname: '/account/orders/order.1089' } as Location;
+    for (const fn of listeners) fn();
+
+    unbind();
+    assert.equal(listeners.size, 0);
+    assert.deepEqual(seen, [
+      { view: 'not-found' },
+      { view: 'home' },
+      { view: 'not-found' },
+      { view: 'account', accountSection: 'order-detail', orderId: 'order.1089' },
+    ]);
+  });
+
+  test('29. Client robots directive enforces noindex on not-found/account/404 and NEVER resets Preview pages to index, follow', () => {
+    // 1. Preview initial document with noindex + Preview host -> navigating anywhere NEVER becomes index, follow
+    const previewCtx = detectClientRobotsContext(PREVIEW_HOST, 'noindex, nofollow', true);
+    assert.equal(previewCtx.isPreview, true);
+    for (const navState of [
+      { view: 'not-found' as const, pageNotFound: true },
+      { view: 'home' as const, pageNotFound: false },
+      { view: 'gallery' as const, pageNotFound: false },
+      { view: 'product' as const, pageNotFound: false },
+      { view: 'collection' as const, pageNotFound: false },
+      { view: 'account' as const, pageNotFound: false },
+    ]) {
+      assert.equal(
+        resolveClientRobotsDirective(navState, previewCtx),
+        'noindex, nofollow',
+        `Preview navigation to ${navState.view} must keep noindex, nofollow`
+      );
+    }
+
+    // Preview shell without initial meta tag (e.g. Preview / via /index) still locks to noindex, nofollow
+    const previewShellCtx = detectClientRobotsContext(PREVIEW_HOST, null, false);
+    assert.equal(previewShellCtx.isPreview, true);
+    assert.equal(resolveClientRobotsDirective({ view: 'home' }, previewShellCtx), 'noindex, nofollow');
+    assert.equal(resolveClientRobotsDirective({ view: 'not-found' }, previewShellCtx), 'noindex, nofollow');
+
+    // 2. Production host with indexable baseline: 404/account -> noindex, follow-up nav back to storefront restores baseline
+    const prodCtx = detectClientRobotsContext(
+      PROD_HOST,
+      'index, follow, max-image-preview:large, max-snippet:-1, max-video-preview:-1',
+      true
+    );
+    assert.equal(prodCtx.isPreview, false);
+    assert.equal(resolveClientRobotsDirective({ view: 'not-found', pageNotFound: true }, prodCtx), 'noindex, nofollow');
+    assert.equal(resolveClientRobotsDirective({ view: 'product', pageNotFound: true }, prodCtx), 'noindex, nofollow');
+    assert.equal(resolveClientRobotsDirective({ view: 'account' }, prodCtx), 'noindex, nofollow');
+    assert.match(
+      String(resolveClientRobotsDirective({ view: 'home', pageNotFound: false }, prodCtx)),
+      /^index, follow/
+    );
+
+    // Production started on a 404 page (initial noindex WITHOUT server indexable payload) does NOT get mistaken for Preview
+    const prod404StartCtx = detectClientRobotsContext(PROD_HOST, 'noindex, nofollow', false);
+    assert.equal(prod404StartCtx.isPreview, false);
+    assert.equal(resolveClientRobotsDirective({ view: 'not-found', pageNotFound: true }, prod404StartCtx), 'noindex, nofollow');
+    assert.equal(resolveClientRobotsDirective({ view: 'home', pageNotFound: false }, prod404StartCtx), 'index, follow');
+
+    // DOM meta helper creates/updates meta[name="robots"] cleanly without touching Preview to index, follow
+    const fakeMeta = { name: 'robots', content: 'noindex, nofollow' } as HTMLMetaElement;
+    const appended: HTMLMetaElement[] = [];
+    const fakeDocWithExisting = {
+      querySelector: (sel: string) => (sel === 'meta[name="robots"]' ? fakeMeta : null),
+      createElement: () => ({ name: '', content: '' }) as unknown as HTMLElement,
+      head: { appendChild: (el: HTMLElement) => appended.push(el as HTMLMetaElement) } as unknown as HTMLHeadElement,
+    };
+    setDocumentRobotsMeta(
+      resolveClientRobotsDirective({ view: 'home' }, previewCtx)!,
+      true,
+      fakeDocWithExisting
+    );
+    assert.equal(fakeMeta.content, 'noindex, nofollow');
+    assert.equal(appended.length, 0);
+  });
+
+  test('30. Direct server requests to unsupported routes return HTTP 404, no-store, noindex, nofollow, compiled assets, and no homepage SEO', async () => {
+    const hasDistBuild = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'));
+    const unknownServerPaths = [
+      '/__unknown-route-check__',
+      '/api/render?type=not-found',
+      '/api/render?type=unknown',
+      '/api/render?type=product&handle=invalid/handle',
+      '/api/render?type=collection&handle=invalid/handle',
+      '/products',
+      '/collections',
+      '/products/classic-tee/extra',
+      '/collections/drop-26/extra',
+      '/nonexistent/deep/page',
+    ];
+
+    for (const envMode of ['production', 'preview'] as const) {
+      const host = envMode === 'preview' ? PREVIEW_HOST : PROD_HOST;
+      await withEnv(
+        {
+          VERCEL_ENV: envMode,
+          SITE_URL: envMode === 'preview' ? `https://${PREVIEW_HOST}` : PROD_ORIGIN,
+        },
+        async () => {
+          for (const targetUrl of unknownServerPaths) {
+            const { req, res, resState } = createMockHttp({
+              url: targetUrl,
+              headers: { host },
+            });
+
+            await renderHandler(req, res);
+
+            assert.equal(resState.statusCode, 404, `${targetUrl} (${envMode}) must return 404`);
+            assert.match(resState.headers['content-type'], /text\/html/);
+            assert.equal(resState.headers['cache-control'], 'no-store');
+            assert.equal(resState.headers['x-robots-tag'], 'noindex, nofollow');
+            assert.match(resState.body, /<meta name="robots" content="noindex, nofollow" \/>/);
+            assert.match(resState.body, /<title>Page Not Found \| Sanelow Merchant Store<\/title>/);
+            assert.match(resState.body, /Page Not Found/);
+            assert.match(resState.body, /"type":"not-found"/);
+            assert.doesNotMatch(resState.body, /<link rel="canonical"/);
+            assert.doesNotMatch(resState.body, /<meta property="og:url"/);
+            assert.doesNotMatch(resState.body, /"@type":\s*"Organization"/);
+            assert.match(
+              resState.body,
+              /<meta property="og:image" content="https:\/\/shop\.sanelowmusiclabel\.co\.za\/sanelow-logo\.jpg" \/>/
+            );
+            assert.doesNotMatch(resState.body, new RegExp(PREVIEW_HOST.replace(/\./g, '\\.')));
+
+            if (hasDistBuild) {
+              assert.match(resState.body, /src="\/assets\/[^"]+\.js"/);
+              assert.match(resState.body, /href="\/assets\/[^"]+\.css"/);
+              assert.doesNotMatch(resState.body, /\/src\/main\.tsx/);
+            }
+          }
+        }
+      );
+    }
+  });
+
+  test('31. Missing product/collection routes return 404 with no-store & forced noindex even on Production; valid routes remain 200', async () => {
+    await withEnv(
+      {
+        VERCEL_ENV: 'production',
+        SITE_URL: PROD_ORIGIN,
+        VITE_SITE_URL: undefined,
+        SHOPIFY_STOREFRONT_ACCESS_TOKEN: 'test-public-token',
+        SHOPIFY_STOREFRONT_PRIVATE_TOKEN: undefined,
+      },
+      async () => {
+        await withFetchMock(
+          (async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body || '{}'));
+            const query = String(parsed.query || '');
+            const handle = parsed.variables?.handle;
+            if (query.includes('GetProductByHandle')) {
+              return new Response(
+                JSON.stringify({
+                  data: {
+                    product:
+                      handle === 'real-hoodie'
+                        ? {
+                            id: 'gid://shopify/Product/1',
+                            handle: 'real-hoodie',
+                            title: 'Real Hoodie',
+                            description: 'Valid piece.',
+                            productType: 'Hoodie',
+                            vendor: 'Sanelow',
+                            availableForSale: true,
+                            priceRange: { minVariantPrice: { amount: '1299.00', currencyCode: 'ZAR' } },
+                            options: [],
+                            images: { edges: [] },
+                            variants: { edges: [] },
+                          }
+                        : null,
+                  },
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+            }
+            return new Response(
+              JSON.stringify({
+                data: {
+                  collection:
+                    handle === 'drop-26'
+                      ? {
+                          id: 'gid://shopify/Collection/1',
+                          handle: 'drop-26',
+                          title: 'Drop 26',
+                          description: 'Valid collection.',
+                          image: null,
+                          products: { edges: [] },
+                        }
+                      : null,
+                },
+              }),
+              { status: 200, headers: { 'Content-Type': 'application/json' } }
+            );
+          }) as typeof globalThis.fetch,
+          async () => {
+            // Missing product on Production -> 404, no-store, forced noindex in both header and meta
+            const missingProd = createMockHttp({
+              url: '/products/does-not-exist',
+              headers: { host: PROD_HOST },
+            });
+            await renderHandler(missingProd.req, missingProd.res);
+            assert.equal(missingProd.resState.statusCode, 404);
+            assert.equal(missingProd.resState.headers['cache-control'], 'no-store');
+            assert.equal(missingProd.resState.headers['x-robots-tag'], 'noindex, nofollow');
+            assert.match(missingProd.resState.body, /<meta name="robots" content="noindex, nofollow" \/>/);
+            assert.match(missingProd.resState.body, /Piece Not Found/);
+
+            // Missing collection on Production -> 404, no-store, forced noindex
+            const missingCol = createMockHttp({
+              url: '/collections/does-not-exist',
+              headers: { host: PROD_HOST },
+            });
+            await renderHandler(missingCol.req, missingCol.res);
+            assert.equal(missingCol.resState.statusCode, 404);
+            assert.equal(missingCol.resState.headers['cache-control'], 'no-store');
+            assert.equal(missingCol.resState.headers['x-robots-tag'], 'noindex, nofollow');
+            assert.match(missingCol.resState.body, /<meta name="robots" content="noindex, nofollow" \/>/);
+            assert.match(missingCol.resState.body, /Collection Not Found/);
+
+            // Valid product, collection, gallery/lookbook/, and explicit homepage remain 200
+            for (const validUrl of [
+              '/',
+              '/api/render?type=home',
+              '/products/real-hoodie',
+              '/collections/drop-26',
+              '/gallery',
+              '/lookbook/',
+            ]) {
+              const ok = createMockHttp({ url: validUrl, headers: { host: PROD_HOST } });
+              await renderHandler(ok.req, ok.res);
+              assert.equal(ok.resState.statusCode, 200, `${validUrl} must return 200`);
+              assert.equal(ok.resState.headers['x-robots-tag'], 'index, follow');
+            }
+          }
+        );
+      }
+    );
+  });
+
+  test('32. vercel.json rewrite ordering preserves /index for valid SPA routes (including dotted order IDs) and sends unknown paths to /api/render?type=not-found', () => {
+    const matchVercelRewrite = (urlPath: string): string | null => {
+      for (const rule of vercelConfig.rewrites as Array<{ source: string; destination: string }>) {
+        // Convert Vercel simple param / regex source to RegExp matching Vercel rewrite semantics
+        if (rule.source.includes('(?!')) {
+          const re = new RegExp(`^${rule.source}$`);
+          if (re.test(urlPath)) return rule.destination;
+          continue;
+        }
+        const escaped = rule.source
+          .replace(/:([a-zA-Z0-9_]+)/g, '([^/]+)')
+          .replace(/\./g, '\\.');
+        const re = new RegExp(`^${escaped}$`);
+        const m = urlPath.match(re);
+        if (m) {
+          let dest = rule.destination;
+          const paramNames = [...rule.source.matchAll(/:([a-zA-Z0-9_]+)/g)].map((p) => p[1]);
+          paramNames.forEach((name, idx) => {
+            dest = dest.replace(`:${name}`, m[idx + 1] || '');
+          });
+          return dest;
+        }
+      }
+      return null;
+    };
+
+    const rewrites = vercelConfig.rewrites as Array<{ source: string; destination: string }>;
+    const orderDetailRuleIdx = rewrites.findIndex((r) => r.source === '/account/orders/:orderId');
+    const notFoundRuleIdx = rewrites.findIndex((r) => r.destination === '/api/render?type=not-found');
+    assert.ok(orderDetailRuleIdx >= 0, '/account/orders/:orderId rule must exist');
+    assert.ok(notFoundRuleIdx > orderDetailRuleIdx, 'not-found catch-all must appear after /account/orders/:orderId');
+
+    // Valid SPA shell routes -> /index
+    for (const spaPath of [
+      '/',
+      '/account',
+      '/account/orders',
+      '/account/orders/gid%3A%2F%2Fshopify%2FOrder%2F1089',
+      '/account/orders/order.1089',
+      '/account/saved',
+      '/account/profile',
+    ]) {
+      assert.equal(matchVercelRewrite(spaPath), '/index', `${spaPath} must rewrite to /index`);
+    }
+
+    // Dynamic SSR & API routes preserved
+    assert.equal(matchVercelRewrite('/sitemap.xml'), '/api/sitemap');
+    assert.equal(matchVercelRewrite('/robots.txt'), '/api/robots');
+    assert.equal(matchVercelRewrite('/products/archive-hoodie'), '/api/render?type=product&handle=archive-hoodie');
+    assert.equal(matchVercelRewrite('/collections/drop-26'), '/api/render?type=collection&handle=drop-26');
+    assert.equal(matchVercelRewrite('/gallery'), '/api/render?type=gallery');
+    assert.equal(matchVercelRewrite('/lookbook'), '/api/render?type=gallery');
+    assert.equal(matchVercelRewrite('/api/auth/login'), '/api/auth?action=login');
+    assert.equal(matchVercelRewrite('/api/customer/orders'), '/api/customer?action=orders');
+    assert.equal(matchVercelRewrite('/api/webhooks/shopify'), '/api/webhook');
+
+    // Unknown/unsupported page routes -> /api/render?type=not-found (HTTP 404 handler)
+    for (const unknownPath of [
+      '/__unknown-route-check__',
+      '/unknown/deep/path',
+      '/products',
+      '/products/a/b',
+      '/collections',
+      '/collections/a/b',
+      '/account/unknown',
+      '/account/orders/1001/extra',
+    ]) {
+      assert.equal(
+        matchVercelRewrite(unknownPath),
+        '/api/render?type=not-found',
+        `${unknownPath} must rewrite to /api/render?type=not-found`
+      );
+    }
+
+    // Missing/existing static files & API routes do NOT hit /index or not-found HTML
+    for (const passThroughPath of [
+      '/assets/index-abc123.js',
+      '/assets/missing-chunk.js',
+      '/assets/style.css',
+      '/favicon.ico',
+      '/nonexistent.json',
+      '/api/missing',
+    ]) {
+      assert.equal(
+        matchVercelRewrite(passThroughPath),
+        null,
+        `${passThroughPath} must not rewrite to SPA shell or HTML not-found`
+      );
+    }
+  });
+
+  test('33. Product/collection missing configuration, upstream errors, thrown fetches, and partial data with errors return sanitized 503 with no-store & noindex', async () => {
+    const hasDistBuild = fs.existsSync(path.join(process.cwd(), 'dist', 'index.html'));
+
+    const assertSanitized503 = (
+      resState: { statusCode: number; headers: Record<string, string>; body: string },
+      label: string
+    ) => {
+      assert.equal(resState.statusCode, 503, `${label}: expected HTTP 503`);
+      assert.match(resState.headers['content-type'], /text\/html/);
+      assert.equal(resState.headers['cache-control'], 'no-store', `${label}: expected Cache-Control: no-store`);
+      assert.equal(resState.headers['x-robots-tag'], 'noindex, nofollow', `${label}: expected X-Robots-Tag noindex`);
+      assert.match(resState.body, /<meta name="robots" content="noindex, nofollow" \/>/);
+      assert.match(resState.body, /<title>Temporarily Unavailable \| Sanelow Merchant Store<\/title>/);
+      assert.match(resState.body, /Temporarily Unavailable/);
+
+      // Must NOT misclassify failures as missing product/collection (404), leak marketing fallback, or emit SEO/schema tags
+      assert.doesNotMatch(resState.body, /Piece Not Found|Collection Not Found/);
+      assert.doesNotMatch(resState.body, /crafted in South Africa/i);
+      assert.doesNotMatch(resState.body, /Exclusive heavyweight hoodies/i);
+      assert.doesNotMatch(resState.body, /<link rel="canonical"/);
+      assert.doesNotMatch(resState.body, /<meta property="og:url"/);
+      assert.doesNotMatch(resState.body, /application\/ld\+json/);
+      assert.doesNotMatch(resState.body, /"@type":\s*"(Product|ProductGroup|Offer|CollectionPage|Organization|WebSite)"/);
+      assert.doesNotMatch(resState.body, /window\.__INITIAL_DATA__/);
+      assert.doesNotMatch(resState.body, /secret-upstream-token|INTERNAL_UPSTREAM_LEAK|Partial Leaked/i);
+      assert.doesNotMatch(resState.body, new RegExp(PREVIEW_HOST.replace(/\./g, '\\.')));
+
+      if (hasDistBuild) {
+        assert.match(resState.body, /src="\/assets\/[^"]+\.js"/);
+        assert.doesNotMatch(resState.body, /\/src\/main\.tsx/);
+      }
+    };
+
+    const targets = ['/products/archive-hoodie', '/collections/drop-26'];
+
+    for (const envMode of ['production', 'preview'] as const) {
+      const host = envMode === 'preview' ? PREVIEW_HOST : PROD_HOST;
+
+      // 1. Missing Shopify Storefront token configuration -> 503 (never calls fetch)
+      await withEnv(
+        {
+          VERCEL_ENV: envMode,
+          SITE_URL: envMode === 'preview' ? `https://${PREVIEW_HOST}` : PROD_ORIGIN,
+          VITE_SITE_URL: undefined,
+          SHOPIFY_STOREFRONT_PRIVATE_TOKEN: undefined,
+          SHOPIFY_STOREFRONT_ACCESS_TOKEN: undefined,
+        },
+        async () => {
+          for (const targetUrl of targets) {
+            const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+            await renderHandler(mockHttp.req, mockHttp.res);
+            assertSanitized503(mockHttp.resState, `missing-config ${envMode} ${targetUrl}`);
+          }
+        }
+      );
+
+      // 2. Upstream failures with tokens present -> 503 across thrown fetch, HTTP 502, GraphQL errors, empty JSON, and partial data + errors
+      await withEnv(
+        {
+          VERCEL_ENV: envMode,
+          SITE_URL: envMode === 'preview' ? `https://${PREVIEW_HOST}` : PROD_ORIGIN,
+          VITE_SITE_URL: undefined,
+          SHOPIFY_STOREFRONT_PRIVATE_TOKEN: undefined,
+          SHOPIFY_STOREFRONT_ACCESS_TOKEN: 'secret-upstream-token',
+        },
+        async () => {
+          // 2a. Thrown fetch
+          await withFetchMock(
+            (async () => {
+              throw new Error('INTERNAL_UPSTREAM_LEAK connection reset');
+            }) as typeof globalThis.fetch,
+            async () => {
+              for (const targetUrl of targets) {
+                const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+                await renderHandler(mockHttp.req, mockHttp.res);
+                assertSanitized503(mockHttp.resState, `thrown-fetch ${envMode} ${targetUrl}`);
+              }
+            }
+          );
+
+          // 2b. Upstream HTTP 502
+          await withFetchMock(
+            (async () =>
+              new Response('INTERNAL_UPSTREAM_LEAK upstream gateway timeout', {
+                status: 502,
+                headers: { 'Content-Type': 'text/plain' },
+              })) as typeof globalThis.fetch,
+            async () => {
+              for (const targetUrl of targets) {
+                const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+                await renderHandler(mockHttp.req, mockHttp.res);
+                assertSanitized503(mockHttp.resState, `http-502 ${envMode} ${targetUrl}`);
+              }
+            }
+          );
+
+          // 2c. GraphQL errors with null entity (must return 503, not 404)
+          await withFetchMock(
+            (async (_url, init) => {
+              const q = String(JSON.parse(String(init?.body || '{}')).query || '');
+              return new Response(
+                JSON.stringify({
+                  data: q.includes('GetProductByHandle') ? { product: null } : { collection: null },
+                  errors: [{ message: 'INTERNAL_UPSTREAM_LEAK throttled' }],
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+            }) as typeof globalThis.fetch,
+            async () => {
+              for (const targetUrl of targets) {
+                const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+                await renderHandler(mockHttp.req, mockHttp.res);
+                assertSanitized503(mockHttp.resState, `graphql-errors-null ${envMode} ${targetUrl}`);
+              }
+            }
+          );
+
+          // 2d. Partial upstream data WITH GraphQL errors (must NEVER enter 200 product/collection SSR)
+          await withFetchMock(
+            (async (_url, init) => {
+              const q = String(JSON.parse(String(init?.body || '{}')).query || '');
+              const partialData = q.includes('GetProductByHandle')
+                ? {
+                    product: {
+                      id: 'gid://shopify/Product/99',
+                      handle: 'archive-hoodie',
+                      title: 'Partial Leaked Hoodie',
+                      description: 'Partial Leaked Description',
+                      availableForSale: true,
+                      priceRange: { minVariantPrice: { amount: '999.00', currencyCode: 'ZAR' } },
+                      images: { edges: [] },
+                      variants: { edges: [] },
+                    },
+                  }
+                : {
+                    collection: {
+                      id: 'gid://shopify/Collection/99',
+                      handle: 'drop-26',
+                      title: 'Partial Leaked Collection',
+                      description: 'Partial Leaked Collection Description',
+                      image: null,
+                      products: { edges: [] },
+                    },
+                  };
+              return new Response(
+                JSON.stringify({
+                  data: partialData,
+                  errors: [{ message: 'INTERNAL_UPSTREAM_LEAK partial resolver failure' }],
+                }),
+                { status: 200, headers: { 'Content-Type': 'application/json' } }
+              );
+            }) as typeof globalThis.fetch,
+            async () => {
+              for (const targetUrl of targets) {
+                const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+                await renderHandler(mockHttp.req, mockHttp.res);
+                assertSanitized503(mockHttp.resState, `partial-with-errors ${envMode} ${targetUrl}`);
+              }
+            }
+          );
+
+          // 2e. Empty / malformed JSON without valid data object -> 503 (never 404)
+          await withFetchMock(
+            (async () =>
+              new Response(JSON.stringify({}), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              })) as typeof globalThis.fetch,
+            async () => {
+              for (const targetUrl of targets) {
+                const mockHttp = createMockHttp({ url: targetUrl, headers: { host } });
+                await renderHandler(mockHttp.req, mockHttp.res);
+                assertSanitized503(mockHttp.resState, `empty-json ${envMode} ${targetUrl}`);
+              }
+            }
+          );
+        }
+      );
+    }
+  });
+
+  test('34. Product/collection shape validation: data: {}, data: [], unrelated/undefined/invalid resource fields return 503 while explicit null returns genuine 404', async () => {
+    const assertSanitized503 = (
+      resState: { statusCode: number; headers: Record<string, string>; body: string },
+      label: string
+    ) => {
+      assert.equal(resState.statusCode, 503, `${label}: expected 503`);
+      assert.equal(resState.headers['cache-control'], 'no-store', `${label}: expected no-store`);
+      assert.equal(resState.headers['x-robots-tag'], 'noindex, nofollow', `${label}: expected X-Robots-Tag noindex`);
+      assert.match(resState.body, /<meta name="robots" content="noindex, nofollow" \/>/);
+      assert.match(resState.body, /Temporarily Unavailable/);
+      assert.doesNotMatch(resState.body, /Piece Not Found|Collection Not Found/);
+      assert.doesNotMatch(resState.body, /application\/ld\+json/);
+      assert.doesNotMatch(resState.body, /<link rel="canonical"/);
+      assert.doesNotMatch(resState.body, /window\.__INITIAL_DATA__/);
+    };
+
+    const invalidShapePayloads: Array<{
+      name: string;
+      buildPayload: (field: 'product' | 'collection') => unknown;
+    }> = [
+      {
+        name: 'data is empty object {}',
+        buildPayload: () => ({ data: {} }),
+      },
+      {
+        name: 'data is empty array []',
+        buildPayload: () => ({ data: [] }),
+      },
+      {
+        name: 'top-level response JSON is array []',
+        buildPayload: () => [],
+      },
+      {
+        name: 'data contains only unrelated resource field',
+        buildPayload: (field) => ({
+          data:
+            field === 'product'
+              ? { collection: { id: 'gid://shopify/Collection/1', handle: 'drop-26', title: 'Drop 26' } }
+              : { product: { id: 'gid://shopify/Product/1', handle: 'hoodie', title: 'Hoodie' } },
+        }),
+      },
+      {
+        name: 'data contains own key with undefined value',
+        buildPayload: (field) => ({ data: { [field]: undefined } }),
+      },
+      {
+        name: 'data resource field is array []',
+        buildPayload: (field) => ({ data: { [field]: [] } }),
+      },
+      {
+        name: 'data resource field is string',
+        buildPayload: (field) => ({ data: { [field]: 'invalid-string' } }),
+      },
+      {
+        name: 'data resource field is number',
+        buildPayload: (field) => ({ data: { [field]: 42 } }),
+      },
+      {
+        name: 'data resource field is boolean false',
+        buildPayload: (field) => ({ data: { [field]: false } }),
+      },
+      {
+        name: 'data resource field is boolean true',
+        buildPayload: (field) => ({ data: { [field]: true } }),
+      },
+    ];
+
+    for (const envMode of ['production', 'preview'] as const) {
+      const host = envMode === 'preview' ? PREVIEW_HOST : PROD_HOST;
+      await withEnv(
+        {
+          VERCEL_ENV: envMode,
+          SITE_URL: envMode === 'preview' ? `https://${PREVIEW_HOST}` : PROD_ORIGIN,
+          VITE_SITE_URL: undefined,
+          SHOPIFY_STOREFRONT_PRIVATE_TOKEN: undefined,
+          SHOPIFY_STOREFRONT_ACCESS_TOKEN: 'test-public-token',
+        },
+        async () => {
+          for (const scenario of invalidShapePayloads) {
+            await withFetchMock(
+              (async (_url, init) => {
+                const q = String(JSON.parse(String(init?.body || '{}')).query || '');
+                const field: 'product' | 'collection' = q.includes('GetProductByHandle')
+                  ? 'product'
+                  : 'collection';
+                const payload = scenario.buildPayload(field);
+                return {
+                  ok: true,
+                  status: 200,
+                  json: async () => payload,
+                } as Response;
+              }) as typeof globalThis.fetch,
+              async () => {
+                for (const url of ['/products/archive-hoodie', '/collections/drop-26']) {
+                  const mockHttp = createMockHttp({ url, headers: { host } });
+                  await renderHandler(mockHttp.req, mockHttp.res);
+                  assertSanitized503(mockHttp.resState, `${envMode} ${url} (${scenario.name})`);
+                }
+              }
+            );
+          }
+
+          // Explicit requested-resource null with NO errors -> genuine 404
+          await withFetchMock(
+            (async (_url, init) => {
+              const q = String(JSON.parse(String(init?.body || '{}')).query || '');
+              const field = q.includes('GetProductByHandle') ? 'product' : 'collection';
+              return new Response(JSON.stringify({ data: { [field]: null } }), {
+                status: 200,
+                headers: { 'Content-Type': 'application/json' },
+              });
+            }) as typeof globalThis.fetch,
+            async () => {
+              const prod404 = createMockHttp({ url: '/products/missing-piece', headers: { host } });
+              await renderHandler(prod404.req, prod404.res);
+              assert.equal(prod404.resState.statusCode, 404);
+              assert.equal(prod404.resState.headers['cache-control'], 'no-store');
+              assert.equal(prod404.resState.headers['x-robots-tag'], 'noindex, nofollow');
+              assert.match(prod404.resState.body, /Piece Not Found/);
+
+              const col404 = createMockHttp({ url: '/collections/missing-collection', headers: { host } });
+              await renderHandler(col404.req, col404.res);
+              assert.equal(col404.resState.statusCode, 404);
+              assert.equal(col404.resState.headers['cache-control'], 'no-store');
+              assert.equal(col404.resState.headers['x-robots-tag'], 'noindex, nofollow');
+              assert.match(col404.resState.body, /Collection Not Found/);
+            }
+          );
+        }
+      );
+    }
+  });
+});
+
+
+
 
