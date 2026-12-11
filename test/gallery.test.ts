@@ -514,11 +514,14 @@ describe('Gallery Draft Regressions', () => {
 
       const tscRenderJs = path.join(tscOutDir, 'render.js');
       const tscDataJs = path.join(tscOutDir, '_gallery-data.js');
+      const tscMoneyJs = path.join(tscOutDir, '_money.js');
       assert.equal(fs.existsSync(tscRenderJs), true, 'tsc must emit render.js');
       assert.equal(fs.existsSync(tscDataJs), true, 'tsc must emit sibling _gallery-data.js');
+      assert.equal(fs.existsSync(tscMoneyJs), true, 'tsc must emit sibling _money.js');
 
       const emittedTscRender = fs.readFileSync(tscRenderJs, 'utf-8');
       assert.match(emittedTscRender, /from ['"]\.\/_gallery-data\.js['"]/);
+      assert.match(emittedTscRender, /from ['"]\.\/_money\.js['"]/);
       assert.equal(/src\/data\/gallery-data/.test(emittedTscRender), false);
 
       // 2. Emit unbundled ESM via esbuild into an isolated tree with NO src/ directory
@@ -530,6 +533,7 @@ describe('Gallery Draft Regressions', () => {
         entryPoints: [
           path.join(process.cwd(), 'api', 'render.ts'),
           path.join(process.cwd(), 'api', '_gallery-data.ts'),
+          path.join(process.cwd(), 'api', '_money.ts'),
         ],
         outdir: esbuildApiDir,
         bundle: false,
@@ -541,6 +545,7 @@ describe('Gallery Draft Regressions', () => {
       const esbuildRenderJs = path.join(esbuildApiDir, 'render.js');
       assert.equal(fs.existsSync(esbuildRenderJs), true);
       assert.equal(fs.existsSync(path.join(esbuildApiDir, '_gallery-data.js')), true);
+      assert.equal(fs.existsSync(path.join(esbuildApiDir, '_money.js')), true);
 
       // 3. Execute BOTH emitted render.js artifacts under plain Node.js ESM (no tsx, no loaders)
       for (const renderEntry of [tscRenderJs, esbuildRenderJs]) {
