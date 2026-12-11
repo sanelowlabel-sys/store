@@ -25,6 +25,7 @@ import {
   setDocumentRobotsMeta,
 } from './lib/routes';
 import { GalleryPage } from './components/GalleryPage';
+import { GALLERY_COPY } from './data/gallery-data';
 import { NotFoundPage } from './components/NotFoundPage';
 import { MerchLoader, MerchProductSkeleton } from './components/MerchLoader';
 import { ShopifySetupBanner } from './components/ShopifySetupBanner';
@@ -537,7 +538,7 @@ export default function App() {
       setActiveCollectionPage(null);
       setPageLoading(false);
       setPageNotFound(false);
-      document.title = 'Gallery — Styling & Archive | Sanelow Merchant Store';
+      document.title = GALLERY_COPY.pageTitle;
       applyRouteRobots('gallery', false);
     } else if (route.view === 'account') {
       setActiveProductPage(null);
