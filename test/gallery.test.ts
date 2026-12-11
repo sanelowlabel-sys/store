@@ -1,0 +1,445 @@
+import './helpers/register-webp-loader';
+import assert from 'node:assert/strict';
+import test, { before, describe } from 'node:test';
+import fs from 'node:fs';
+import path from 'node:path';
+import React from 'react';
+import { renderToStaticMarkup } from 'react-dom/server';
+import {
+  GALLERY_COPY,
+  GALLERY_ITEMS,
+  GALLERY_EXCLUDED_LOOKS,
+  GALLERY_REVIEW_MANIFEST,
+} from '../src/data/gallery-data';
+import { parseUrlRoute } from '../src/lib/routes';
+import renderHandler from '../api/render';
+
+let GALLERY_ASSET_URLS: Record<string, string>;
+let getGalleryAssetUrl: typeof import('../src/data/gallery-assets').getGalleryAssetUrl;
+let getMissingGalleryAssets: typeof import('../src/data/gallery-assets').getMissingGalleryAssets;
+let GalleryPage: typeof import('../src/components/GalleryPage').GalleryPage;
+let LookbookPage: typeof import('../src/components/LookbookPage').LookbookPage;
+
+function createMockHttp(url: string, host = 'shop.sanelowmusiclabel.co.za') {
+  const req: any = {
+    method: 'GET',
+    url,
+    headers: { host },
+  };
+  const resState = {
+    statusCode: 200,
+    headers: {} as Record<string, string>,
+    body: '',
+  };
+  const res: any = {
+    get statusCode() {
+      return resState.statusCode;
+    },
+    set statusCode(code: number) {
+      resState.statusCode = code;
+    },
+    setHeader(key: string, value: string) {
+      resState.headers[key.toLowerCase()] = value;
+    },
+    end(chunk?: string) {
+      if (chunk) resState.body += chunk;
+    },
+  };
+  return { req, res, resState };
+}
+
+describe('Gallery Draft Regressions', () => {
+  before(async () => {
+    const assetsMod = await import('../src/data/gallery-assets');
+    GALLERY_ASSET_URLS = assetsMod.GALLERY_ASSET_URLS;
+    getGalleryAssetUrl = assetsMod.getGalleryAssetUrl;
+    getMissingGalleryAssets = assetsMod.getMissingGalleryAssets;
+
+    const galleryPageMod = await import('../src/components/GalleryPage');
+    GalleryPage = galleryPageMod.GalleryPage;
+
+    const lookbookPageMod = await import('../src/components/LookbookPage');
+    LookbookPage = lookbookPageMod.LookbookPage;
+  });
+
+  test('1. Asset selection uses the 23 revised full-length images (samples + Batches 1-4 + corrected 14/15/24), excluding Look 18 and superseded files', () => {
+    assert.equal(GALLERY_ITEMS.length, 23);
+    assert.equal(GALLERY_REVIEW_MANIFEST.totalActiveEntries, 23);
+
+    const lookNumbers = GALLERY_ITEMS.map((item) => item.lookNumber).sort((a, b) => a - b);
+    const expectedLookNumbers = [
+      1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12,
+      13, 14, 15, 16, 17, 19, 20, 21, 22, 23, 24,
+    ];
+    assert.deepEqual(lookNumbers, expectedLookNumbers);
+    assert.equal(lookNumbers.includes(18), false, 'Look 18 must remain excluded');
+
+    const ids = GALLERY_ITEMS.map((i) => i.id);
+    assert.equal(new Set(ids).size, 23, 'All gallery IDs must be unique');
+
+    const expectedSelectedOriginals: Record<number, string> = {
+      1: 'gallery_look_01_rev_1796835628827.jpg',
+      2: 'gallery_look_02_rev_1796816303767.jpg',
+      3: 'gallery_look_03_rev_1796835629795.jpg',
+      4: 'gallery_look_04_rev_1796834404335.jpg',
+      5: 'gallery_look_05_rev_1796835630637.jpg',
+      6: 'gallery_look_06_rev_1796835631370.jpg',
+      7: 'gallery_look_07_rev_1796834406559.jpg',
+      8: 'gallery_look_08_rev_1796835631232.jpg',
+      9: 'gallery_look_09_rev_1796816304752.jpg',
+      10: 'gallery_look_10_rev_1796836058657.jpg',
+      11: 'gallery_look_11_rev_1796836058982.jpg',
+      12: 'gallery_look_12_rev_1796836060116.jpg',
+      13: 'gallery_look_13_rev_1796836062268.jpg',
+      14: 'gallery_look_14_rev_v2b_1796946704318.jpg',
+      15: 'gallery_look_15_rev_v2a_1796946705593.jpg',
+      16: 'gallery_look_16_rev_1796816305309.jpg',
+      17: 'gallery_look_17_rev_1796836435345.jpg',
+      19: 'gallery_look_19_rev_1796834407303.jpg',
+      20: 'gallery_look_20_rev_1796836435730.jpg',
+      21: 'gallery_look_21_rev_1796836436150.jpg',
+      22: 'gallery_look_22_rev_1796834408577.jpg',
+      23: 'gallery_look_23_rev_1796816305197.jpg',
+      24: 'gallery_look_24_rev_v2b_1796946708149.jpg',
+    };
+
+    for (const [lookNumStr, expectedFilename] of Object.entries(expectedSelectedOriginals)) {
+      const look = GALLERY_ITEMS.find((i) => i.lookNumber === Number(lookNumStr));
+      assert.equal(look?.originalFilename, expectedFilename);
+      assert.equal(
+        look?.derivativeFilename,
+        expectedFilename.replace(/\.jpg$/, '_grid.webp')
+      );
+    }
+
+    const allFilesJoined = GALLERY_ITEMS.map(
+      (i) => `${i.originalFilename} ${i.derivativeFilename}`
+    ).join(' ');
+    const supersededPatterns = [
+      '1796504',
+      'gallery_look_18_',
+      'gallery_look_14_rev_1796836063771',
+      'gallery_look_14_rev_corr_1796837792193',
+      'gallery_look_14_rev_v2a_1796946702794',
+      'gallery_look_15_rev_1796836434099',
+      'gallery_look_15_rev_corr_1796837793063',
+      'gallery_look_15_rev_v2b_1796946706383',
+      'gallery_look_24_rev_1796834410665',
+      'gallery_look_24_rev_corr_1796837794740',
+      'gallery_look_24_rev_v2a_1796946709983',
+    ];
+    for (const forbidden of supersededPatterns) {
+      assert.equal(
+        allFilesJoined.includes(forbidden),
+        false,
+        `Superseded or excluded asset must not be active: ${forbidden}`
+      );
+    }
+    assert.equal(/yellow_hands|house_friends_mockup|sanelow_merch/.test(allFilesJoined), false);
+
+    assert.ok(
+      GALLERY_EXCLUDED_LOOKS.some((e) => e.lookNumber === 18),
+      'Look 18 holdout must be recorded in manifest exclusions'
+    );
+  });
+
+  test('2. Every selected revised original and optimized WebP derivative exists on disk with valid measured portrait dimensions', () => {
+    const imagesDir = path.join(process.cwd(), 'src', 'assets', 'images');
+    for (const item of GALLERY_ITEMS) {
+      const origPath = path.join(imagesDir, item.originalFilename);
+      const derivPath = path.join(imagesDir, item.derivativeFilename);
+
+      assert.equal(fs.existsSync(origPath), true, `Missing revised asset: ${item.originalFilename}`);
+      assert.equal(fs.existsSync(derivPath), true, `Missing WebP derivative: ${item.derivativeFilename}`);
+
+      const derivStat = fs.statSync(derivPath);
+      assert.equal(derivStat.size, item.derivativeBytes, `Byte mismatch for ${item.derivativeFilename}`);
+      assert.equal(item.width, 600);
+      assert.equal(item.height, 894);
+      assert.equal(item.originalWidth, 848);
+      assert.equal(item.originalHeight, 1264);
+      assert.notEqual(item.originalWidth / item.originalHeight, 2 / 3, 'Must preserve measured 848x1264 geometry instead of assuming 2:3');
+    }
+  });
+
+  test('3. All 23 revised entries are full-length model-led styling concepts recording all featured garments and honest fidelity notes', () => {
+    for (const item of GALLERY_ITEMS) {
+      assert.equal(item.compositionType, 'model', `Look ${item.lookNumber} must use full-length model composition`);
+      assert.ok(item.garments.some((g) => g.role === 'top'), `Look ${item.lookNumber} must record a top`);
+      assert.ok(item.garments.some((g) => g.role === 'bottom'), `Look ${item.lookNumber} must record a bottom`);
+      for (const g of item.garments) {
+        assert.ok(/^[a-z0-9-]+$/.test(g.handle), `Invalid handle on Look ${item.lookNumber}: ${g.handle}`);
+        assert.ok(g.title.trim().length > 0);
+        assert.ok(g.colourway.trim().length > 0);
+        assert.match(g.referenceUrl, /^https:\/\/cdn\.shopify\.com\//);
+      }
+    }
+
+    const look14 = GALLERY_ITEMS.find((i) => i.lookNumber === 14);
+    const look14Bottom = look14?.garments.find((g) => g.role === 'bottom');
+    assert.equal(look14Bottom?.handle, 'embroidered-rose-joggers-garment-dyed-fleece-sweatpants');
+    assert.equal(look14Bottom?.colourway, 'Pepper');
+
+    const look17 = GALLERY_ITEMS.find((i) => i.lookNumber === 17);
+    const look17Base = look17?.garments.find((g) => g.role === 'base-layer');
+    assert.equal(look17Base?.handle, 'colorful-handprint-quarter-zip-pullover');
+    assert.equal(look17Base?.colourway, 'White');
+
+    const look20 = GALLERY_ITEMS.find((i) => i.lookNumber === 20);
+    const look20Top = look20?.garments.find((g) => g.role === 'top');
+    assert.equal(look20Top?.handle, 'retro-accordion-music-long-sleeve-tee');
+    assert.equal(look20Top?.colourway, 'White');
+
+    const look23 = GALLERY_ITEMS.find((i) => i.lookNumber === 23);
+    assert.match(look23?.limitations || '', /not usable as a lettering reference/i);
+
+    assert.match(
+      GALLERY_REVIEW_MANIFEST.verificationScopeNote,
+      /does not constitute exact artwork verification/i
+    );
+  });
+
+  test('4. Separate descriptive product links render for top, base layer (Look 17), and bottom without prices or commerce controls', () => {
+    const html = renderToStaticMarkup(
+      React.createElement(GalleryPage, {
+        onNavigateHome: () => {},
+        onNavigateProduct: () => {},
+      })
+    );
+
+    const decodedHtml = html
+      .replace(/&amp;/g, '&')
+      .replace(/&#x27;|&#39;/g, "'")
+      .replace(/&quot;/g, '"');
+
+    let expectedTotalLinks = 0;
+    for (const item of GALLERY_ITEMS) {
+      assert.ok(item.altText.trim().length >= 20, `Alt text too short for ${item.id}`);
+      assert.doesNotMatch(
+        item.altText.toLowerCase(),
+        /real shoot|customer photo|exact fit|testimonial/
+      );
+
+      for (const garment of item.garments) {
+        expectedTotalLinks += 1;
+        assert.ok(
+          html.includes(`href="/products/${garment.handle}"`),
+          `Expected product link for /products/${garment.handle} on ${item.id}`
+        );
+        assert.ok(
+          decodedHtml.includes(garment.title),
+          `Expected descriptive product title "${garment.title}" on ${item.id}`
+        );
+      }
+    }
+
+    assert.equal(expectedTotalLinks, 47, 'Expected 23 tops + 23 bottoms + 1 Look 17 base layer = 47 links');
+    assert.equal((html.match(/href="\/products\//g) || []).length, 47);
+    assert.doesNotMatch(html, /Add to Bag|Quick Add|ZAR|USD|\$\d|R\s?\d/);
+    assert.doesNotMatch(html, /aspect-\[3\/4\]|object-cover/, 'Must preserve full garment composition without aggressive cropping');
+  });
+
+  test('5. Removes coming-soon content when entries exist, preserves LookbookPage alias, and removes lightbox modal', () => {
+    const galleryHtml = renderToStaticMarkup(
+      React.createElement(GalleryPage, {
+        onNavigateHome: () => {},
+        onNavigateProduct: () => {},
+      })
+    );
+    const lookbookHtml = renderToStaticMarkup(
+      React.createElement(LookbookPage, {
+        onNavigateHome: () => {},
+        onNavigateProduct: () => {},
+      })
+    );
+
+    assert.equal(galleryHtml, lookbookHtml);
+    assert.doesNotMatch(galleryHtml, /Gallery Coming Soon/i);
+    assert.doesNotMatch(galleryHtml, /AI-generated styling mockups/i);
+    assert.doesNotMatch(galleryHtml, /not customer photographs/i);
+    assert.doesNotMatch(galleryHtml, /role="dialog"/);
+    assert.match(galleryHtml, /grid-cols-1 sm:grid-cols-2 lg:grid-cols-3/);
+    assert.match(galleryHtml, /width="600" height="894"/);
+  });
+
+  test('6. Consistent copy across client UI, routes, and SSR responses for /gallery and /lookbook', async () => {
+    assert.deepEqual(parseUrlRoute('/gallery'), { view: 'gallery' });
+    assert.deepEqual(parseUrlRoute('/lookbook'), { view: 'gallery' });
+
+    const clientHtml = renderToStaticMarkup(
+      React.createElement(GalleryPage, {
+        onNavigateHome: () => {},
+        onNavigateProduct: () => {},
+      })
+    );
+
+    for (const copyText of [
+      GALLERY_COPY.heading,
+      GALLERY_COPY.subtitle,
+      GALLERY_COPY.discreetNote,
+    ]) {
+      assert.ok(clientHtml.includes(copyText), `Client GalleryPage must include "${copyText}"`);
+    }
+
+    for (const url of ['/gallery', '/lookbook']) {
+      const { req, res, resState } = createMockHttp(url);
+      await renderHandler(req, res);
+
+      assert.equal(resState.statusCode, 200);
+      assert.match(
+        resState.body,
+        /<title>Gallery — Styling concepts \| Sanelow Merchant Store<\/title>/
+      );
+      assert.ok(resState.body.includes(GALLERY_COPY.heading));
+      assert.ok(resState.body.includes(GALLERY_COPY.subtitle));
+      assert.ok(resState.body.includes(GALLERY_COPY.discreetNote));
+      assert.doesNotMatch(resState.body, /The Sanelow Gallery/i);
+      assert.doesNotMatch(resState.body, /AI-generated styling mockups/i);
+      assert.doesNotMatch(resState.body, /not customer photographs/i);
+      assert.match(
+        resState.body,
+        /href="\/products\/hoodie-colorful-graffiti-piano-key-graphic-pullover"/
+      );
+      assert.match(
+        resState.body,
+        /href="\/products\/embroidered-lion-heart-joggers-patriotic-lion-graphic-sweatpants"/
+      );
+      assert.match(
+        resState.body,
+        /href="\/products\/colorful-handprint-quarter-zip-pullover"/
+      );
+      assert.match(
+        resState.body,
+        /href="\/products\/retro-accordion-music-long-sleeve-tee"/
+      );
+    }
+  });
+
+  test('7. Static asset mapping uses explicit imports without runtime import.meta.glob or unhashed fallbacks, and fails loudly on missing entries', () => {
+    const assetsSource = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'data', 'gallery-assets.ts'),
+      'utf-8'
+    );
+    assert.equal(
+      assetsSource.includes('import.meta.glob'),
+      false,
+      'gallery-assets.ts must not depend on import.meta.glob'
+    );
+    assert.equal(
+      /\/assets\/\$\{/.test(assetsSource),
+      false,
+      'gallery-assets.ts must not contain fabricated /assets/<filename> fallbacks'
+    );
+
+    assert.deepEqual(getMissingGalleryAssets(), []);
+    assert.equal(Object.keys(GALLERY_ASSET_URLS).length, 23);
+
+    for (const item of GALLERY_ITEMS) {
+      const resolved = getGalleryAssetUrl(item);
+      assert.ok(resolved.length > 0);
+    }
+
+    assert.throws(
+      () => getGalleryAssetUrl('gallery_look_99_missing_grid.webp'),
+      /Missing Gallery asset mapping/
+    );
+    assert.throws(
+      () => getGalleryAssetUrl(GALLERY_ITEMS[0], {}),
+      /Missing Gallery asset mapping/
+    );
+
+    const partialMap = { ...GALLERY_ASSET_URLS };
+    delete partialMap[GALLERY_ITEMS[0].derivativeFilename];
+    assert.deepEqual(getMissingGalleryAssets(partialMap), [GALLERY_ITEMS[0].derivativeFilename]);
+    assert.equal(getMissingGalleryAssets({}).length, 23);
+  });
+
+  test('8. Production-built Gallery bundle resolves all 23 revised images to emitted hashed files in dist/assets', () => {
+    const distDir = path.join(process.cwd(), 'dist');
+    const distIndexPath = path.join(distDir, 'index.html');
+    assert.equal(
+      fs.existsSync(distIndexPath),
+      true,
+      'Production build output dist/index.html must exist; run npm run build first'
+    );
+
+    const distHtml = fs.readFileSync(distIndexPath, 'utf-8');
+    const scriptMatch = distHtml.match(/<script type="module"[^>]+src="(\/assets\/[^"]+\.js)"/);
+    assert.ok(scriptMatch, 'dist/index.html must reference an emitted module script in /assets/');
+
+    const entryJsPath = path.join(distDir, scriptMatch[1].replace(/^\//, ''));
+    assert.equal(fs.existsSync(entryJsPath), true, `Missing built entry bundle ${entryJsPath}`);
+    const bundleCode = fs.readFileSync(entryJsPath, 'utf-8');
+
+    assert.equal(
+      bundleCode.includes('import.meta.glob'),
+      false,
+      'Built production bundle must not contain runtime import.meta.glob references'
+    );
+    assert.ok(
+      bundleCode.includes('Missing Gallery asset mapping'),
+      'Built production bundle must include strict missing-mapping error check'
+    );
+
+    const mapMatch = bundleCode.match(
+      /\{\s*["']gallery_look_01_rev_1796835628827_grid\.webp["']\s*:\s*[^}]+\}/
+    );
+    assert.ok(
+      mapMatch,
+      'Built production bundle must contain compiled filename-to-URL map for revised Gallery assets'
+    );
+
+    const resolvedVarValues = new Map<string, string>();
+    const varDeclRegex = /(?:^|[^A-Za-z0-9_$])([A-Za-z_$][\w$]*)\s*=\s*["'](\/assets\/gallery_look_[^"']+\.webp)["']/g;
+    for (const m of bundleCode.matchAll(varDeclRegex)) {
+      resolvedVarValues.set(m[1], m[2]);
+    }
+
+    const entryRegex = /["'](gallery_look_[^"']+\.webp)["']\s*:\s*(?:["']([^"']+)["']|([A-Za-z_$][\w$]*))/g;
+    const builtMap: Record<string, string> = {};
+    for (const m of mapMatch[0].matchAll(entryRegex)) {
+      const key = m[1];
+      const literalUrl = m[2];
+      const ident = m[3];
+      const resolved = literalUrl || (ident ? resolvedVarValues.get(ident) : undefined);
+      if (resolved) {
+        builtMap[key] = resolved;
+      }
+    }
+
+    assert.equal(
+      Object.keys(builtMap).length,
+      23,
+      `Expected 23 resolved entries in built Gallery asset map, got ${Object.keys(builtMap).length}`
+    );
+
+    const seenResolvedUrls = new Set<string>();
+    for (const item of GALLERY_ITEMS) {
+      const resolvedUrl = builtMap[item.derivativeFilename];
+      assert.ok(
+        resolvedUrl,
+        `Production Gallery asset map missing resolved URL for ${item.derivativeFilename}`
+      );
+      const expectedPrefix = `/assets/${item.derivativeFilename.replace(/\.webp$/, '')}-`;
+      assert.ok(
+        resolvedUrl.startsWith(expectedPrefix) && resolvedUrl.endsWith('.webp'),
+        `Production Gallery resolved "${resolvedUrl}" for ${item.derivativeFilename}, expected hashed /assets/ path`
+      );
+      assert.notEqual(
+        resolvedUrl,
+        `/assets/${item.derivativeFilename}`,
+        'Resolved production URL must not fall back to unhashed /assets/<filename>'
+      );
+      const emittedFilePath = path.join(distDir, resolvedUrl.replace(/^\//, ''));
+      assert.equal(
+        fs.existsSync(emittedFilePath),
+        true,
+        `Emitted production file missing on disk for resolved URL ${resolvedUrl}`
+      );
+      assert.ok(fs.statSync(emittedFilePath).size > 0);
+      seenResolvedUrls.add(resolvedUrl);
+    }
+
+    assert.equal(seenResolvedUrls.size, 23, 'All 23 production Gallery image URLs must be distinct');
+  });
+});

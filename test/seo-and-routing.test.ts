@@ -37,6 +37,7 @@ import {
   setDocumentRobotsMeta,
 } from '../src/lib/routes';
 import { NotFoundPage } from '../src/components/NotFoundPage';
+import { CollectionPage, shouldHideCollectionHeading } from '../src/components/CollectionPage';
 
 // Helper to create a mock HTTP request and response
 function createMockHttp({
@@ -2385,7 +2386,197 @@ describe('Pass 3: Truthful Unknown-Route Handling (Client, Server & Rewrites)', 
       );
     }
   });
+
+  test('35. Collection sanelow-merch-group visually hides page h1 and removes heading-only spacing while preserving other collection headings across client and SSR', async () => {
+    assert.equal(shouldHideCollectionHeading('sanelow-merch-group'), true);
+    assert.equal(shouldHideCollectionHeading('Sanelow-Merch-Group'), true);
+    assert.equal(shouldHideCollectionHeading('drop-26'), false);
+    assert.equal(shouldHideCollectionHeading(''), false);
+
+    const sampleProduct = {
+      id: 'gid://shopify/Product/501',
+      title: 'Archive Heavyweight Hoodie',
+      handle: 'archive-heavyweight-hoodie',
+      description: 'Heavyweight fleece.',
+      price: 1299,
+      category: 'hoodies-fleece' as const,
+      image: 'https://cdn.shopify.com/s/files/hoodie.jpg',
+      images: ['https://cdn.shopify.com/s/files/hoodie.jpg'],
+      sizes: ['M', 'L'],
+      badge: 'DROP 26',
+      inStock: true,
+      variants: [
+        {
+          id: 'gid://shopify/ProductVariant/5010',
+          title: 'M',
+          price: 1299,
+          availableForSale: true,
+          selectedOptions: [{ name: 'Size', value: 'M' }],
+        },
+      ],
+    };
+
+    // 1. Client CollectionPage: sanelow-merch-group (no description) -> sr-only h1, no oversized h1, no heading-only border/padding
+    const clientHiddenNoDescHtml = renderToStaticMarkup(
+      React.createElement(CollectionPage, {
+        collection: {
+          id: 'gid://shopify/Collection/701',
+          handle: 'sanelow-merch-group',
+          title: 'Sanelow Merch Group',
+          description: '',
+          products: [sampleProduct],
+        },
+        currency: 'ZAR',
+        isWishlisted: () => false,
+        onToggleWishlist: () => {},
+        onQuickView: () => {},
+        onBackToHome: () => {},
+      })
+    );
+
+    assert.match(clientHiddenNoDescHtml, /<h1 class="sr-only">Sanelow Merch Group<\/h1>/);
+    assert.doesNotMatch(clientHiddenNoDescHtml, /text-3xl sm:text-5xl font-heading font-extrabold/);
+    assert.doesNotMatch(clientHiddenNoDescHtml, /<div class="mb-10 border-b border-\[#e2e8f0\] pb-8">/);
+    assert.match(clientHiddenNoDescHtml, /aria-label="Breadcrumb"/);
+    assert.match(clientHiddenNoDescHtml, /Back to Catalogue/);
+    assert.match(clientHiddenNoDescHtml, /COLLECTION • 1 PIECES/);
+    assert.match(clientHiddenNoDescHtml, /Archive Heavyweight Hoodie/);
+    assert.match(clientHiddenNoDescHtml, /grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4 gap-6/);
+
+    // 2. Client CollectionPage: sanelow-merch-group (with description) -> sr-only h1 + visible description preserved
+    const clientHiddenWithDescHtml = renderToStaticMarkup(
+      React.createElement(CollectionPage, {
+        collection: {
+          id: 'gid://shopify/Collection/701',
+          handle: 'sanelow-merch-group',
+          title: 'Sanelow Merch Group',
+          description: 'Official apparel and merchandise catalogue.',
+          products: [sampleProduct],
+        },
+        currency: 'ZAR',
+        isWishlisted: () => false,
+        onToggleWishlist: () => {},
+        onQuickView: () => {},
+        onBackToHome: () => {},
+      })
+    );
+
+    assert.match(clientHiddenWithDescHtml, /<h1 class="sr-only">Sanelow Merch Group<\/h1>/);
+    assert.doesNotMatch(clientHiddenWithDescHtml, /text-3xl sm:text-5xl font-heading font-extrabold/);
+    assert.match(clientHiddenWithDescHtml, /Official apparel and merchandise catalogue\./);
+
+    // 3. Client CollectionPage: other collection handle keeps large visible heading & divider
+    const clientOtherHtml = renderToStaticMarkup(
+      React.createElement(CollectionPage, {
+        collection: {
+          id: 'gid://shopify/Collection/702',
+          handle: 'drop-26',
+          title: 'Drop 26 Outerwear',
+          description: 'Seasonal outerwear pieces.',
+          products: [sampleProduct],
+        },
+        currency: 'ZAR',
+        isWishlisted: () => false,
+        onToggleWishlist: () => {},
+        onQuickView: () => {},
+        onBackToHome: () => {},
+      })
+    );
+
+    assert.match(
+      clientOtherHtml,
+      /<h1 class="text-3xl sm:text-5xl font-heading font-extrabold uppercase tracking-tight text-\[#0f172a\] mb-4">Drop 26 Outerwear<\/h1>/
+    );
+    assert.match(clientOtherHtml, /<div class="mb-10 border-b border-\[#e2e8f0\] pb-8">/);
+
+    // 4. Server renderHandler: /collections/sanelow-merch-group matches client rule while keeping title, canonical, & CollectionPage JSON-LD
+    await withEnv(
+      {
+        VERCEL_ENV: 'production',
+        SITE_URL: PROD_ORIGIN,
+        VITE_SITE_URL: undefined,
+        SHOPIFY_STOREFRONT_PRIVATE_TOKEN: undefined,
+        SHOPIFY_STOREFRONT_ACCESS_TOKEN: 'test-public-token',
+      },
+      async () => {
+        await withFetchMock(
+          (async (_url, init) => {
+            const parsed = JSON.parse(String(init?.body || '{}'));
+            const handle = parsed?.variables?.handle;
+            const collection =
+              handle === 'sanelow-merch-group'
+                ? {
+                    id: 'gid://shopify/Collection/701',
+                    handle: 'sanelow-merch-group',
+                    title: 'Sanelow Merch Group',
+                    description: '',
+                    image: null,
+                    products: {
+                      edges: [
+                        {
+                          node: {
+                            id: 'gid://shopify/Product/501',
+                            handle: 'archive-heavyweight-hoodie',
+                            title: 'Archive Heavyweight Hoodie',
+                            priceRange: { minVariantPrice: { amount: '1299.00', currencyCode: 'ZAR' } },
+                            images: { edges: [] },
+                          },
+                        },
+                      ],
+                    },
+                  }
+                : {
+                    id: 'gid://shopify/Collection/702',
+                    handle: 'drop-26',
+                    title: 'Drop 26 Outerwear',
+                    description: 'Seasonal outerwear pieces.',
+                    image: null,
+                    products: { edges: [] },
+                  };
+            return new Response(JSON.stringify({ data: { collection } }), {
+              status: 200,
+              headers: { 'Content-Type': 'application/json' },
+            });
+          }) as typeof globalThis.fetch,
+          async () => {
+            const targetRes = createMockHttp({
+              url: '/collections/sanelow-merch-group',
+              headers: { host: PROD_HOST },
+            });
+            await renderHandler(targetRes.req, targetRes.res);
+
+            assert.equal(targetRes.resState.statusCode, 200);
+            assert.match(targetRes.resState.body, /<h1 class="sr-only">Sanelow Merch Group<\/h1>/);
+            assert.doesNotMatch(targetRes.resState.body, /text-3xl sm:text-4xl font-black text-black tracking-tight/);
+            assert.doesNotMatch(targetRes.resState.body, /<div class="border-b border-zinc-200 pb-8 mb-8">/);
+            assert.match(targetRes.resState.body, /<title>Sanelow Merch Group \| Sanelow Merchant Store<\/title>/);
+            assert.match(
+              targetRes.resState.body,
+              /<link rel="canonical" href="https:\/\/shop\.sanelowmusiclabel\.co\.za\/collections\/sanelow-merch-group" \/>/
+            );
+            assert.match(targetRes.resState.body, /"@type":\s*"CollectionPage"/);
+            assert.match(targetRes.resState.body, /"name":\s*"Sanelow Merch Group"/);
+            assert.match(targetRes.resState.body, /Archive Heavyweight Hoodie/);
+
+            const otherRes = createMockHttp({
+              url: '/collections/drop-26',
+              headers: { host: PROD_HOST },
+            });
+            await renderHandler(otherRes.req, otherRes.res);
+
+            assert.equal(otherRes.resState.statusCode, 200);
+            assert.match(
+              otherRes.resState.body,
+              /<h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight">Drop 26 Outerwear<\/h1>/
+            );
+            assert.match(otherRes.resState.body, /<div class="border-b border-zinc-200 pb-8 mb-8">/);
+          }
+        );
+      }
+    );
+  });
 });
+
 
 
 

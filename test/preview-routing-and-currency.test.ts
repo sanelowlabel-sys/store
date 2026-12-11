@@ -660,38 +660,38 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     }
   });
 
-  it('18. Reconciles exact lookbook entry count directly from data source (20 photo slots + 2 editorial entries)', async () => {
+  it('18. Reconciles exact gallery/lookbook entry count directly from data source (23 verified styling concept looks)', async () => {
     const { LOOKBOOK_ITEMS } = await import('../src/data/lookbook-data.js');
-    const photoSlots = LOOKBOOK_ITEMS.filter((item: any) => !item.isEditorialCard);
-    const editorialEntries = LOOKBOOK_ITEMS.filter((item: any) => Boolean(item.isEditorialCard));
 
-    assert.equal(photoSlots.length, 20, 'Data source must contain exactly 20 photographic entries');
-    assert.equal(editorialEntries.length, 2, 'Data source must contain exactly 2 editorial entries');
-    assert.equal(LOOKBOOK_ITEMS.length, 22, 'Total lookbook entries must equal 22');
+    assert.equal(LOOKBOOK_ITEMS.length, 23, 'Total lookbook/gallery entries must equal 23 (01-24 excluding Look 18)');
+    const ids = new Set(LOOKBOOK_ITEMS.map((i: any) => i.id));
+    assert.equal(ids.size, 23, 'All 23 gallery item IDs must be unique');
+    assert.equal(ids.has('look-18'), false, 'Look 18 must remain held out');
 
     for (const item of LOOKBOOK_ITEMS) {
       assert.ok(item.id, 'Item must have an id');
       assert.ok(item.title, 'Item must have a title');
-      assert.ok(['portrait', 'landscape', 'square'].includes(item.aspectRatio), 'Item must have a valid aspect ratio');
+      assert.equal(item.aspectRatio, 'portrait', 'Item must preserve portrait aspect ratio');
       assert.ok(item.altText, 'Item must have useful alt text');
     }
   });
 
-  it('19. Photography classification and neutral editorial copy: slots are classified as unverified with no unsubstantiated claims', async () => {
-    const { LOOKBOOK_ITEMS } = await import('../src/data/lookbook-data.js');
-    
-    const photoSlots = LOOKBOOK_ITEMS.filter((item: any) => !item.isEditorialCard);
-    for (const slot of photoSlots) {
-      assert.equal(
-        slot.verificationStatus,
-        'unverified',
-        `Slot ${slot.id} must be neutrally classified as unverified until approved photos exist`
-      );
-    }
+  it('19. Neutral gallery copy & metadata: avoids fabricated product claims, real-shoot wording, and fit demonstrations', async () => {
+    const { GALLERY_COPY, GALLERY_ITEMS } = await import('../src/data/gallery-data.js');
 
-    // Unsubstantiated claims check
-    const serialized = JSON.stringify(LOOKBOOK_ITEMS).toLowerCase();
-    const unsupportedClaims = ['450 gsm', 'air cargo dispatch', 'ballistic nylon', '24 oz canvas', 'reflective print'];
+    const serialized = `${JSON.stringify(GALLERY_COPY)} ${JSON.stringify(GALLERY_ITEMS)}`.toLowerCase();
+    const unsupportedClaims = [
+      '450 gsm',
+      'air cargo dispatch',
+      'ballistic nylon',
+      '24 oz canvas',
+      'reflective print',
+      'real shoot',
+      'customer photo',
+      'testimonial',
+      'exact fit',
+      'crafted in south africa',
+    ];
     for (const claim of unsupportedClaims) {
       assert.equal(
         serialized.includes(claim),
@@ -701,62 +701,55 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     }
   });
 
-  it('20. Strict product mapping: only map products checked against catalogue, otherwise leave productHandle undefined', async () => {
+  it('20. Verified product mapping: all 23 gallery entries link only to verified Shopify product handles with View product action', async () => {
     const { LOOKBOOK_ITEMS } = await import('../src/data/lookbook-data.js');
-    
-    // In this preview without confirmed catalogue handles, all product references must be undefined
+
     for (const item of LOOKBOOK_ITEMS) {
-      assert.equal(
-        item.productHandle,
-        undefined,
-        `Look ${item.id} must have undefined productHandle when not checked against actual catalogue`
+      assert.ok(
+        typeof item.productHandle === 'string' && /^[a-z0-9-]+$/.test(item.productHandle),
+        `Look ${item.id} must specify a valid verified kebab-case productHandle`
       );
-      assert.equal(
-        item.productTitle,
-        undefined,
-        `Look ${item.id} must have undefined productTitle when not checked against actual catalogue`
-      );
+      assert.ok(item.productTitle, `Look ${item.id} must have verified productTitle`);
+      assert.match(item.referenceUrl, /^https:\/\/cdn\.shopify\.com\//);
     }
   });
 
-  it('21. Public storefront renders ONE polished coming soon section when no approved photos exist, retaining 20 slots in data source', async () => {
-    const { LOOKBOOK_ITEMS } = await import('../src/data/lookbook-data.js');
-    const approved = LOOKBOOK_ITEMS.filter((i: any) => i.verificationStatus === 'approved' && Boolean(i.imageUrl));
-    assert.equal(approved.length, 0, 'Currently zero approved photos exist in data source');
+  it('21. Renders 23-card Styling concepts grid without coming-soon placeholder or lightbox when entries exist', async () => {
+    await import('./helpers/register-webp-loader.js');
+    const React = await import('react');
+    const { renderToStaticMarkup } = await import('react-dom/server');
+    const { GalleryPage } = await import('../src/components/GalleryPage.js');
 
-    // In normal public storefront without approved photos, LookbookPage displays a single coming soon section
-    // and suppresses 20 empty photo cards. The data source maintains all 20 photographic slots for future use.
-    const photoSlots = LOOKBOOK_ITEMS.filter((i: any) => !i.isEditorialCard);
-    assert.equal(photoSlots.length, 20, 'Retains all 20 photo slots in data source for future photography additions');
+    const html = renderToStaticMarkup(
+      React.createElement(GalleryPage, {
+        onNavigateHome: () => {},
+        onNavigateProduct: () => {},
+      })
+    );
+
+    assert.equal(html.includes('Gallery Coming Soon'), false, 'Coming soon section must not render when entries exist');
+    assert.equal(html.includes('role="dialog"'), false, 'Lightbox dialog must not render');
+    assert.match(html, /<h1[^>]*>Styling concepts<\/h1>/);
+    assert.equal((html.match(/<article /g) || []).length, 23, 'Must render 23 gallery cards');
   });
 
   it('22. Gallery route (/gallery) and compatibility alias (/lookbook) resolve consistently', async () => {
-    function parseRouteForTest(pathname: string): { view: string } {
-      if (pathname === '/gallery' || pathname.startsWith('/gallery')) return { view: 'gallery' };
-      if (pathname === '/lookbook' || pathname.startsWith('/lookbook')) return { view: 'gallery' };
-      return { view: 'home' };
-    }
+    const { parseUrlRoute } = await import('../src/lib/routes.js');
 
-    assert.equal(parseRouteForTest('/gallery').view, 'gallery');
-    assert.equal(parseRouteForTest('/gallery/').view, 'gallery');
-    assert.equal(parseRouteForTest('/lookbook').view, 'gallery', '/lookbook must alias to gallery view');
-    assert.equal(parseRouteForTest('/lookbook/archive').view, 'gallery');
-    assert.equal(parseRouteForTest('/').view, 'home');
+    assert.equal(parseUrlRoute('/gallery').view, 'gallery');
+    assert.equal(parseUrlRoute('/gallery/').view, 'gallery');
+    assert.equal(parseUrlRoute('/lookbook').view, 'gallery', '/lookbook must alias to gallery view');
+    assert.equal(parseUrlRoute('/lookbook/').view, 'gallery');
+    assert.equal(parseUrlRoute('/').view, 'home');
   });
 
-  it('23. AI-generated styling mockups data model: reviewStatus is unreviewed, with required transparency disclaimer', async () => {
-    const { GALLERY_ITEMS } = await import('../src/data/gallery-data.js');
-    const mockupSlots = GALLERY_ITEMS.filter((item: any) => !item.isEditorialCard);
-    assert.equal(mockupSlots.length, 20);
-
-    for (const slot of mockupSlots) {
-      assert.equal(slot.reviewStatus, 'unreviewed', `Slot ${slot.id} must have reviewStatus unreviewed`);
-    }
-
-    // Mandatory transparency disclaimer copy check
-    const disclaimer = 'AI-generated styling mockups — Illustrative styling previews, not customer photographs. Refer to product photos and descriptions for item details.';
-    assert.ok(disclaimer.includes('AI-generated styling mockups'));
-    assert.ok(disclaimer.includes('not customer photographs'));
+  it('23. Styling concepts copy uses discreet illustrative styling note without prominent AI-mockup banner', async () => {
+    const { GALLERY_COPY } = await import('../src/data/gallery-data.js');
+    assert.equal(GALLERY_COPY.heading, 'Styling concepts');
+    assert.equal(GALLERY_COPY.subtitle, 'Music-inspired merchandise, styled your way.');
+    assert.equal(GALLERY_COPY.discreetNote, 'Illustrative styling. Refer to product photos for garment details.');
+    assert.equal(GALLERY_COPY.discreetNote.toLowerCase().includes('ai-generated'), false);
+    assert.equal(GALLERY_COPY.metaDescription.toLowerCase().includes('ai-generated'), false);
   });
 
   it('24. Safety flags enforcement: custom customer accounts & testing flags remain strictly false', async () => {
