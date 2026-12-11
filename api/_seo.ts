@@ -1,5 +1,6 @@
 import fs from 'fs';
 import path from 'path';
+import { buildTruthfulSchemaOffer } from './_money.js';
 
 // Technical SEO, Canonical URL, OpenGraph & Schema.org JSON-LD Helpers
 // Base URL defaults to https://shop.sanelowmusiclabel.co.za and is configurable via environment variables.
@@ -107,7 +108,7 @@ export function generateOrganizationSchema(baseUrl: string) {
     name: 'Sanelow Merchant Store',
     url: baseUrl,
     logo: `${baseUrl}/sanelow-logo.jpg`,
-        email: 'merch@sanelowmusiclabel.co.za',
+    email: 'merch@sanelowmusiclabel.co.za',
     contactPoint: [
       {
         '@type': 'ContactPoint',
@@ -115,7 +116,6 @@ export function generateOrganizationSchema(baseUrl: string) {
         contactType: 'customer service',
       },
     ],
-
     sameAs: [
       'https://sanelowmusiclabel.co.za',
     ],
@@ -202,20 +202,14 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
   // Single-variant product: use schema.org/Product
   if (variants.length <= 1) {
     const singleVar = variants[0];
-    const offer: Record<string, any> = {
-      '@type': 'Offer',
+    const offer = buildTruthfulSchemaOffer({
+      money: singleVar ? singleVar.price : productNode.priceRange?.minVariantPrice,
       url: singleVar?.id ? `${canonicalUrl}?variant=${encodeURIComponent(singleVar.id)}` : canonicalUrl,
-      price: singleVar?.price?.amount || productNode.priceRange?.minVariantPrice?.amount || '0.00',
-      priceCurrency: singleVar?.price?.currencyCode || productNode.priceRange?.minVariantPrice?.currencyCode || 'ZAR',
-      availability: singleVar
-        ? (singleVar.availableForSale ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock')
-        : (productNode.availableForSale ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock'),
-      itemCondition: 'https://schema.org/NewCondition',
-    };
-
-    if (singleVar?.sku && singleVar.sku.trim()) {
-      offer.sku = singleVar.sku.trim();
-    }
+      availableForSale: singleVar
+        ? Boolean(singleVar.availableForSale)
+        : Boolean(productNode.availableForSale),
+      sku: singleVar?.sku,
+    });
 
     const singleSchema: Record<string, any> = {
       '@context': 'https://schema.org',
@@ -224,9 +218,9 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
       description: cleanDesc,
       url: canonicalUrl,
       image: productImages,
-      offers: offer,
     };
 
+    if (offer) singleSchema.offers = offer;
     if (brandObj) singleSchema.brand = brandObj;
     if (singleVar?.sku && singleVar.sku.trim()) singleSchema.sku = singleVar.sku.trim();
 
@@ -237,20 +231,12 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
   const hasVariant = variants.map((v: any) => {
     const variantUrl = `${canonicalUrl}?variant=${encodeURIComponent(v.id)}`;
     const variantImg = v.image?.url || productImages[0];
-    const variantOffer: Record<string, any> = {
-      '@type': 'Offer',
+    const variantOffer = buildTruthfulSchemaOffer({
+      money: v.price,
       url: variantUrl,
-      price: v.price?.amount || '0.00',
-      priceCurrency: v.price?.currencyCode || 'ZAR',
-      availability: v.availableForSale
-        ? 'https://schema.org/InStock'
-        : 'https://schema.org/OutOfStock',
-      itemCondition: 'https://schema.org/NewCondition',
-    };
-
-    if (v.sku && v.sku.trim()) {
-      variantOffer.sku = v.sku.trim();
-    }
+      availableForSale: Boolean(v.availableForSale),
+      sku: v.sku,
+    });
 
     const variantProduct: Record<string, any> = {
       '@type': 'Product',
@@ -258,8 +244,11 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
       description: cleanDesc,
       image: variantImg,
       url: variantUrl,
-      offers: variantOffer,
     };
+
+    if (variantOffer) {
+      variantProduct.offers = variantOffer;
+    }
 
     if (v.sku && v.sku.trim()) {
       variantProduct.sku = v.sku.trim();

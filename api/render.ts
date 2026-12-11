@@ -3,6 +3,7 @@ import { parse } from 'url';
 import fs from 'fs';
 import path from 'path';
 import { GALLERY_COPY, GALLERY_ITEMS } from './_gallery-data.js';
+import { buildTruthfulSchemaOffer, formatServerMoneyText } from './_money.js';
 
 // Pinned Stable Shopify Storefront API Version
 export const SHOPIFY_API_VERSION = '2026-10';
@@ -320,20 +321,14 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
 
   if (variants.length <= 1) {
     const singleVar = variants[0];
-    const offer: Record<string, any> = {
-      '@type': 'Offer',
+    const offer = buildTruthfulSchemaOffer({
+      money: singleVar ? singleVar.price : productNode.priceRange?.minVariantPrice,
       url: singleVar?.id ? `${canonicalUrl}?variant=${encodeURIComponent(singleVar.id)}` : canonicalUrl,
-      price: singleVar?.price?.amount || productNode.priceRange?.minVariantPrice?.amount || '0.00',
-      priceCurrency: singleVar?.price?.currencyCode || productNode.priceRange?.minVariantPrice?.currencyCode || 'ZAR',
-      availability: singleVar
-        ? (singleVar.availableForSale ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock')
-        : (productNode.availableForSale ? 'https://schema.org/InStock' : 'https://schema.org/OutOfStock'),
-      itemCondition: 'https://schema.org/NewCondition',
-    };
-
-    if (singleVar?.sku && singleVar.sku.trim()) {
-      offer.sku = singleVar.sku.trim();
-    }
+      availableForSale: singleVar
+        ? Boolean(singleVar.availableForSale)
+        : Boolean(productNode.availableForSale),
+      sku: singleVar?.sku,
+    });
 
     const singleSchema: Record<string, any> = {
       '@context': 'https://schema.org',
@@ -342,9 +337,9 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
       description: cleanDesc,
       url: canonicalUrl,
       image: productImages,
-      offers: offer,
     };
 
+    if (offer) singleSchema.offers = offer;
     if (brandObj) singleSchema.brand = brandObj;
     if (singleVar?.sku && singleVar.sku.trim()) singleSchema.sku = singleVar.sku.trim();
 
@@ -354,20 +349,12 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
   const hasVariant = variants.map((v: any) => {
     const variantUrl = `${canonicalUrl}?variant=${encodeURIComponent(v.id)}`;
     const variantImg = v.image?.url || productImages[0];
-    const variantOffer: Record<string, any> = {
-      '@type': 'Offer',
+    const variantOffer = buildTruthfulSchemaOffer({
+      money: v.price,
       url: variantUrl,
-      price: v.price?.amount || '0.00',
-      priceCurrency: v.price?.currencyCode || 'ZAR',
-      availability: v.availableForSale
-        ? 'https://schema.org/InStock'
-        : 'https://schema.org/OutOfStock',
-      itemCondition: 'https://schema.org/NewCondition',
-    };
-
-    if (v.sku && v.sku.trim()) {
-      variantOffer.sku = v.sku.trim();
-    }
+      availableForSale: Boolean(v.availableForSale),
+      sku: v.sku,
+    });
 
     const variantProduct: Record<string, any> = {
       '@type': 'Product',
@@ -375,8 +362,11 @@ export function generateProductSchema(productNode: any, baseUrl: string) {
       description: cleanDesc,
       image: variantImg,
       url: variantUrl,
-      offers: variantOffer,
     };
+
+    if (variantOffer) {
+      variantProduct.offers = variantOffer;
+    }
 
     if (v.sku && v.sku.trim()) {
       variantProduct.sku = v.sku.trim();
@@ -912,8 +902,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
           { name: product.title, url: canonicalUrl },
         ]);
 
-        const minPrice = product.priceRange?.minVariantPrice?.amount || '0.00';
-        const currency = product.priceRange?.minVariantPrice?.currencyCode || 'ZAR';
+        const productPriceDisplay = formatServerMoneyText(product.priceRange?.minVariantPrice);
 
         const bodyHtml = `
           <article class="max-w-7xl mx-auto px-4 sm:px-6 lg:px-8 py-10 lg:py-16">
@@ -934,7 +923,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                 <div>
                   <span class="text-xs font-mono font-bold text-red-600 uppercase tracking-wider">${escapeHtml(product.productType || 'Exclusive Piece')}</span>
                   <h1 class="text-3xl sm:text-4xl font-black text-black tracking-tight mt-1">${escapeHtml(product.title)}</h1>
-                  <p class="text-2xl font-black text-black mt-3">${escapeHtml(currency)} ${escapeHtml(minPrice)}</p>
+                  <p class="text-2xl font-black text-black mt-3">${escapeHtml(productPriceDisplay)}</p>
                 </div>
                 <div class="prose text-sm text-zinc-600 leading-relaxed">
                   <p>${escapeHtml(description)}</p>
@@ -1073,7 +1062,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
                     </div>
                     <h2 class="text-sm font-black text-black group-hover:text-red-600 transition-colors">${escapeHtml(prod.title)}</h2>
                   </a>
-                  <p class="text-xs font-mono font-bold mt-2">${escapeHtml(prod.priceRange?.minVariantPrice?.currencyCode || 'ZAR')} ${escapeHtml(prod.priceRange?.minVariantPrice?.amount || '0.00')}</p>
+                  <p class="text-xs font-mono font-bold mt-2">${escapeHtml(formatServerMoneyText(prod.priceRange?.minVariantPrice))}</p>
                 </div>
               `
                 )
