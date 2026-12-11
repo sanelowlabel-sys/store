@@ -107,6 +107,7 @@ export async function shopifyFetch<T>({
   if (customShopifyFetch) {
     return customShopifyFetch({ operation, variables });
   }
+
   try {
     const proxyResponse = await fetch('/api/shopify', {
       method: 'POST',
@@ -396,9 +397,6 @@ export function transformShopifyProduct(node: any): Product {
   const features: string[] = [];
   if (tags.some((t: string) => t.toLowerCase().includes('heavyweight'))) {
     features.push('Heavyweight premium construction');
-  }
-  if (tags.some((t: string) => t.toLowerCase().includes('organic'))) {
-    features.push('100% certified organic fabric');
   }
   if (tags.some((t: string) => t.toLowerCase().includes('oversized'))) {
     features.push('Oversized streetwear drape');
