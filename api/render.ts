@@ -2,7 +2,7 @@ import type { IncomingMessage, ServerResponse } from 'http';
 import { parse } from 'url';
 import fs from 'fs';
 import path from 'path';
-import { GALLERY_COPY, GALLERY_ITEMS } from '../src/data/gallery-data';
+import { GALLERY_COPY, GALLERY_ITEMS } from './_gallery-data.js';
 
 // Pinned Stable Shopify Storefront API Version
 export const SHOPIFY_API_VERSION = '2026-10';
