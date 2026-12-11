@@ -2,7 +2,9 @@ import './helpers/register-webp-loader';
 import assert from 'node:assert/strict';
 import test, { before, describe } from 'node:test';
 import fs from 'node:fs';
+import os from 'node:os';
 import path from 'node:path';
+import { execFileSync } from 'node:child_process';
 import React from 'react';
 import { renderToStaticMarkup } from 'react-dom/server';
 import {
@@ -441,5 +443,151 @@ describe('Gallery Draft Regressions', () => {
     }
 
     assert.equal(seenResolvedUrls.size, 23, 'All 23 production Gallery image URLs must be distinct');
+  });
+
+  test('9. Emitted server JavaScript resolves shared Gallery data under Node ESM without tsx or browser asset imports', async () => {
+    const serverDataSource = fs.readFileSync(
+      path.join(process.cwd(), 'api', '_gallery-data.ts'),
+      'utf-8'
+    );
+    const renderSource = fs.readFileSync(
+      path.join(process.cwd(), 'api', 'render.ts'),
+      'utf-8'
+    );
+    const clientBridgeSource = fs.readFileSync(
+      path.join(process.cwd(), 'src', 'data', 'gallery-data.ts'),
+      'utf-8'
+    );
+
+    assert.equal(
+      /\b(?:import|export)\b[^;\n]*(?:gallery-assets|\.(?:webp|jpg|jpeg|png))|import\.meta\.glob|\b(?:window|document)\./.test(
+        serverDataSource
+      ),
+      false,
+      'Server data module api/_gallery-data.ts must remain free of browser-only asset/DOM imports'
+    );
+    assert.match(
+      renderSource,
+      /from ['"]\.\/_gallery-data\.js['"]/,
+      'api/render.ts must import ./_gallery-data.js with an explicit .js ESM extension'
+    );
+    assert.equal(
+      /\.\.\/src\//.test(renderSource),
+      false,
+      'api/render.ts must not depend on cross-directory ../src/ imports at serverless runtime'
+    );
+    assert.match(
+      clientBridgeSource,
+      /from ['"]\.\.\/\.\.\/api\/_gallery-data\.js['"]/,
+      'src/data/gallery-data.ts must re-export from api/_gallery-data.js as single source of truth'
+    );
+
+    const esbuild = await import('esbuild');
+    const tscBin = path.join(process.cwd(), 'node_modules', 'typescript', 'bin', 'tsc');
+    const tmpBase = fs.mkdtempSync(path.join(os.tmpdir(), 'sanelow-api-esm-'));
+
+    try {
+      // 1. Emit via TypeScript (per-file ESM compilation, matching non-bundled server build)
+      const tscOutDir = path.join(tmpBase, 'tsc-out');
+      fs.mkdirSync(tscOutDir, { recursive: true });
+      execFileSync(
+        process.execPath,
+        [
+          tscBin,
+          path.join(process.cwd(), 'api', 'render.ts'),
+          '--target',
+          'ES2022',
+          '--module',
+          'ESNext',
+          '--moduleResolution',
+          'bundler',
+          '--esModuleInterop',
+          '--skipLibCheck',
+          '--noEmit',
+          'false',
+          '--outDir',
+          tscOutDir,
+        ],
+        { stdio: 'pipe' }
+      );
+      fs.writeFileSync(path.join(tscOutDir, 'package.json'), JSON.stringify({ type: 'module' }));
+
+      const tscRenderJs = path.join(tscOutDir, 'render.js');
+      const tscDataJs = path.join(tscOutDir, '_gallery-data.js');
+      assert.equal(fs.existsSync(tscRenderJs), true, 'tsc must emit render.js');
+      assert.equal(fs.existsSync(tscDataJs), true, 'tsc must emit sibling _gallery-data.js');
+
+      const emittedTscRender = fs.readFileSync(tscRenderJs, 'utf-8');
+      assert.match(emittedTscRender, /from ['"]\.\/_gallery-data\.js['"]/);
+      assert.equal(/src\/data\/gallery-data/.test(emittedTscRender), false);
+
+      // 2. Emit unbundled ESM via esbuild into an isolated tree with NO src/ directory
+      const esbuildOutDir = path.join(tmpBase, 'esbuild-out');
+      const esbuildApiDir = path.join(esbuildOutDir, 'api');
+      fs.mkdirSync(esbuildApiDir, { recursive: true });
+      fs.writeFileSync(path.join(esbuildOutDir, 'package.json'), JSON.stringify({ type: 'module' }));
+      await esbuild.build({
+        entryPoints: [
+          path.join(process.cwd(), 'api', 'render.ts'),
+          path.join(process.cwd(), 'api', '_gallery-data.ts'),
+        ],
+        outdir: esbuildApiDir,
+        bundle: false,
+        format: 'esm',
+        platform: 'node',
+        target: 'node22',
+      });
+
+      const esbuildRenderJs = path.join(esbuildApiDir, 'render.js');
+      assert.equal(fs.existsSync(esbuildRenderJs), true);
+      assert.equal(fs.existsSync(path.join(esbuildApiDir, '_gallery-data.js')), true);
+
+      // 3. Execute BOTH emitted render.js artifacts under plain Node.js ESM (no tsx, no loaders)
+      for (const renderEntry of [tscRenderJs, esbuildRenderJs]) {
+        const resultJson = execFileSync(
+          process.execPath,
+          [
+            '--input-type=module',
+            '-e',
+            `
+              import handler from ${JSON.stringify(renderEntry)};
+              async function invoke(url) {
+                const state = { statusCode: 200, headers: {}, body: '' };
+                const req = { method: 'GET', url, headers: { host: 'shop.sanelowmusiclabel.co.za' } };
+                const res = {
+                  get statusCode() { return state.statusCode; },
+                  set statusCode(c) { state.statusCode = c; },
+                  setHeader(k, v) { state.headers[k.toLowerCase()] = v; },
+                  end(c) { if (c) state.body += c; }
+                };
+                await handler(req, res);
+                return state;
+              }
+              const gallery = await invoke('/gallery');
+              const lookbook = await invoke('/lookbook');
+              console.log(JSON.stringify({
+                galleryStatus: gallery.statusCode,
+                lookbookStatus: lookbook.statusCode,
+                hasHeading: gallery.body.includes('Styling concepts'),
+                hasSubHeading: gallery.body.includes('Music-inspired merchandise, styled your way.'),
+                productLinkCount: (gallery.body.match(/href="\\/products\\//g) || []).length,
+                lookbookLinkCount: (lookbook.body.match(/href="\\/products\\//g) || []).length,
+              }));
+            `,
+          ],
+          { cwd: path.dirname(renderEntry), encoding: 'utf-8' }
+        );
+
+        const parsed = JSON.parse(resultJson.trim());
+        assert.equal(parsed.galleryStatus, 200);
+        assert.equal(parsed.lookbookStatus, 200);
+        assert.equal(parsed.hasHeading, true);
+        assert.equal(parsed.hasSubHeading, true);
+        assert.equal(parsed.productLinkCount, 47);
+        assert.equal(parsed.lookbookLinkCount, 47);
+      }
+    } finally {
+      fs.rmSync(tmpBase, { recursive: true, force: true });
+    }
   });
 });
