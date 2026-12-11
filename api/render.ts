@@ -1185,7 +1185,7 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
     if (type === 'home') {
       const defaultTitle = 'Sanelow Merchant Store | Official Streetwear & Merch';
       const defaultDesc =
-        'Official Sanelow merchandise store. Exclusive heavyweight hoodies, graphic tees, outerwear and accessories crafted in South Africa.';
+        'Explore music-inspired merchandise from Sanelow, including clothing and accessories. View each product for available options and details.';
       const defaultCanonical = baseUrl;
 
       res.statusCode = 200;
