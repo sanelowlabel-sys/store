@@ -18,6 +18,10 @@ export interface CollectionPageProps {
   onBackToHome: () => void;
 }
 
+export function shouldHideCollectionHeading(handle?: string | null): boolean {
+  return typeof handle === 'string' && handle.trim().toLowerCase() === 'sanelow-merch-group';
+}
+
 export const CollectionPage: React.FC<CollectionPageProps> = ({
   collection,
   currency,
@@ -31,6 +35,9 @@ export const CollectionPage: React.FC<CollectionPageProps> = ({
   const collectionProducts = useMemo(() => {
     return collection.products || [];
   }, [collection]);
+
+  const hideVisibleHeading = shouldHideCollectionHeading(collection.handle);
+  const hasDescription = Boolean(collection.description && collection.description.trim());
 
   return (
     <div id="collection-main" className="min-h-screen bg-white text-[#0f172a] py-6 sm:py-8 lg:py-12 scroll-mt-20 sm:scroll-mt-24">
@@ -89,15 +96,31 @@ export const CollectionPage: React.FC<CollectionPageProps> = ({
         </button>
 
         {/* Header */}
-        <div className="mb-10 border-b border-[#e2e8f0] pb-8">
-          <div className="inline-flex items-center gap-2 px-3 py-1 bg-[#f8fafc] border border-[#e2e8f0] rounded-full text-[#0f172a] text-xs font-mono mb-4 shadow-xs">
+        <div
+          className={
+            hideVisibleHeading
+              ? hasDescription
+                ? 'mb-8 border-b border-[#e2e8f0] pb-6'
+                : 'mb-6'
+              : 'mb-10 border-b border-[#e2e8f0] pb-8'
+          }
+        >
+          <div
+            className={`inline-flex items-center gap-2 px-3 py-1 bg-[#f8fafc] border border-[#e2e8f0] rounded-full text-[#0f172a] text-xs font-mono shadow-xs ${
+              hideVisibleHeading && !hasDescription ? '' : 'mb-4'
+            }`}
+          >
             <Layers className="w-3.5 h-3.5 text-red-600" />
             <span>COLLECTION • {collectionProducts.length} PIECES</span>
           </div>
-          <h1 className="text-3xl sm:text-5xl font-heading font-extrabold uppercase tracking-tight text-[#0f172a] mb-4">
-            {collection.title}
-          </h1>
-          {collection.description && (
+          {hideVisibleHeading ? (
+            <h1 className="sr-only">{collection.title}</h1>
+          ) : (
+            <h1 className="text-3xl sm:text-5xl font-heading font-extrabold uppercase tracking-tight text-[#0f172a] mb-4">
+              {collection.title}
+            </h1>
+          )}
+          {hasDescription && (
             <p className="text-[#64748b] max-w-2xl text-sm sm:text-base leading-relaxed">
               {collection.description}
             </p>
