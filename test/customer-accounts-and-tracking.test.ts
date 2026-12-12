@@ -116,19 +116,29 @@ test('Shopify Hosted Customer Accounts & Order Tracking Specifications', async (
     );
   });
 
-  await t.test('5. Truthful configuration warning is shown when SHOPIFY_CUSTOMER_ACCOUNT_URL is not set', () => {
+  await t.test('5. Unavailable account/tracking copy is shown cleanly without developer setup instructions when customer account URL is not set', () => {
     const portalSource = fs.readFileSync(path.resolve('./src/components/CustomerPortalModal.tsx'), 'utf-8');
     const trackSource = fs.readFileSync(path.resolve('./src/components/TrackOrderModal.tsx'), 'utf-8');
 
     assert.match(
       portalSource,
-      /SHOPIFY_CUSTOMER_ACCOUNT_URL/,
-      'CustomerPortalModal must explain how to configure SHOPIFY_CUSTOMER_ACCOUNT_URL when missing'
+      /Account access is temporarily unavailable\. Please try again later\./,
+      'CustomerPortalModal must show concise shopper-facing unavailable message when unconfigured'
+    );
+    assert.doesNotMatch(
+      portalSource,
+      /Shopify Admin|Vercel|environment variables|Configuration Notice/i,
+      'CustomerPortalModal must not expose developer setup instructions'
     );
     assert.match(
       trackSource,
-      /SHOPIFY_CUSTOMER_ACCOUNT_URL/,
-      'TrackOrderModal must explain how to configure SHOPIFY_CUSTOMER_ACCOUNT_URL when missing'
+      /Order tracking is temporarily unavailable\. Check your order emails for any tracking information, or contact us for help\./,
+      'TrackOrderModal must show concise shopper-facing unavailable message when unconfigured'
+    );
+    assert.doesNotMatch(
+      trackSource,
+      /View Setup Instructions|Printify|environment yet|registers dispatch/i,
+      'TrackOrderModal must not expose setup instructions, internal vendor names, or dispatch tracking promises'
     );
   });
 

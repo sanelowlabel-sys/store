@@ -2265,7 +2265,7 @@ describe('ProductModal Keyboard Accessibility & Focus Management', () => {
     try {
       const isAccountBodyVisible = () =>
         findElements(dom.doc.body, (el) =>
-          el.textContent.includes('Configuration Notice — Hosted Customer Accounts')
+          el.textContent.includes('Account access is temporarily unavailable. Please try again later.')
         ).length > 0;
       const isWishlistBodyVisible = () =>
         findElements(dom.doc.body, (el) =>
