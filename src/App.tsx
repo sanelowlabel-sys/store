@@ -374,7 +374,7 @@ export default function App() {
 
       if (!result.configured) {
         setIsConfigured(false);
-        setCatalogError(result.errorMessage || 'Shopify Storefront Token is not configured');
+        setCatalogError('Products are temporarily unavailable. Please try again.');
         if (!hadExistingCatalogue) {
           setProducts([]);
         }
@@ -383,20 +383,16 @@ export default function App() {
         if (hadExistingCatalogue) {
           // If an existing catalogue is displayed and a background refresh fails on a later page,
           // RETAIN that existing catalogue. Do NOT replace it with the partial refresh result!
-          setCatalogError(
-            `Catalogue refresh incomplete: ${result.errorMessage}. Previously loaded ${productsRef.current.length} pieces remain displayed.`
-          );
-          showToast('Refresh incomplete — existing catalogue retained');
+          setCatalogError('Products are temporarily unavailable. Please try again.');
+          showToast('Products are temporarily unavailable.');
         } else {
           // On initial load without existing catalogue: show partial results if any were fetched
           if (result.products.length > 0) {
             setProducts(result.products);
             setIsCatalogueTruncated(true);
-            setCatalogError(
-              `Catalogue partially loaded: ${result.errorMessage}. Disclosing ${result.products.length} available pieces.`
-            );
+            setCatalogError('Products are temporarily unavailable. Please try again.');
           } else {
-            setCatalogError(result.errorMessage);
+            setCatalogError('Products are temporarily unavailable. Please try again.');
           }
         }
         backoffDelayRef.current = Math.min(300000, backoffDelayRef.current * 1.5);
@@ -409,15 +405,9 @@ export default function App() {
         setLastSyncedAt(new Date());
         backoffDelayRef.current = 60000;
       }
-    } catch (err: any) {
+    } catch {
       if (requestId === latestRequestIdRef.current) {
-        if (hadExistingCatalogue) {
-          setCatalogError(
-            `Connection issue during refresh: ${err?.message || 'Network error'}. Previously loaded pieces remain displayed.`
-          );
-        } else {
-          setCatalogError(err?.message || 'Error connecting to Shopify catalogue');
-        }
+        setCatalogError('Products are temporarily unavailable. Please try again.');
       }
     } finally {
       if (requestId === latestRequestIdRef.current) {
@@ -792,8 +782,7 @@ export default function App() {
           className="bg-amber-50 border-b border-amber-200 px-4 py-2.5 text-xs text-amber-900 flex items-center justify-between"
         >
           <div className="flex items-center gap-2">
-            <span className="font-semibold">Account session unresolved:</span>
-            <span>{sessionError}</span>
+            <span>Account access is temporarily unavailable. Please try again later.</span>
           </div>
           <button
             type="button"
@@ -1019,13 +1008,13 @@ export default function App() {
                   </span>
                   <span>•</span>
                   <span className="flex items-center gap-1.5">
-                    <span className={`w-2 h-2 rounded-full ${isConfigured ? 'bg-emerald-500' : 'bg-amber-500'}`} />
+                    <span className={`w-2 h-2 rounded-full ${isConfigured && !catalogError ? 'bg-emerald-500' : 'bg-amber-500'}`} />
                     <span>
-                      {isConfigured
-                        ? lastSyncedAt
+                      {!isConfigured || catalogError
+                        ? 'Temporarily unavailable'
+                        : lastSyncedAt
                           ? `Refreshed ${lastSyncedAt.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' })}`
-                          : 'Live sync active'
-                        : 'Setup required'}
+                          : 'Live sync active'}
                     </span>
                   </span>
                   <button
@@ -1033,7 +1022,7 @@ export default function App() {
                     onClick={() => loadLiveProducts(false)}
                     disabled={isRefreshingCatalog}
                     className="text-[#64748b] hover:text-[#0f172a] flex items-center gap-1 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded px-1"
-                    title="Refresh Shopify catalogue"
+                    title="Refresh catalogue"
                   >
                     <RefreshCw className={`w-3 h-3 ${isRefreshingCatalog ? 'animate-spin text-red-600' : ''}`} />
                     <span className="underline">Sync</span>
@@ -1043,14 +1032,15 @@ export default function App() {
                   <div className="mt-2.5 px-3 py-2 bg-amber-50 border border-amber-200 rounded-lg text-xs text-amber-800 font-mono flex items-center justify-between gap-2 animate-in fade-in">
                     <div className="flex items-center gap-2">
                       <span className="w-1.5 h-1.5 rounded-full bg-amber-600 shrink-0" />
-                      <span>{catalogError}</span>
+                      <span>Products are temporarily unavailable. Please try again.</span>
                     </div>
                     <button
                       type="button"
-                      onClick={() => setCatalogError(null)}
-                      className="text-amber-700 hover:text-amber-900 text-[11px] underline shrink-0 cursor-pointer"
+                      onClick={() => loadLiveProducts(false)}
+                      disabled={isRefreshingCatalog}
+                      className="text-amber-900 font-semibold hover:text-amber-950 text-[11px] underline shrink-0 disabled:opacity-50 cursor-pointer"
                     >
-                      Dismiss
+                      {isRefreshingCatalog ? 'Retrying...' : 'Retry'}
                     </button>
                   </div>
                 )}
@@ -1127,45 +1117,55 @@ export default function App() {
                 ))}
               </div>
             ) : products.length === 0 ? (
-              <div className="py-20 text-center space-y-5 max-w-lg mx-auto">
-                <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center mx-auto text-red-600 shadow-xs">
-                  <ShoppingBag className="w-8 h-8" />
-                </div>
+              !isConfigured || catalogError ? (
+                <div className="py-20 text-center space-y-5 max-w-lg mx-auto">
+                  <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center mx-auto text-red-600 shadow-xs">
+                    <ShoppingBag className="w-8 h-8" />
+                  </div>
 
-                <div className="space-y-2">
-                  <h3 className="text-xl font-heading font-extrabold text-[#0f172a] tracking-tight">
-                    {!isConfigured
-                      ? 'Shopify Storefront Token Required'
-                      : 'No Published Products Found'}
-                  </h3>
-                  <p className="text-xs text-[#64748b] leading-relaxed">
-                    {!isConfigured
-                      ? `Connect to your Shopify store (${SHOPIFY_STORE_DOMAIN}) by setting SHOPIFY_STOREFRONT_ACCESS_TOKEN in your Vercel deployment or environment.`
-                      : `Storefront connected to ${SHOPIFY_STORE_DOMAIN}, but no products were returned. Ensure your products are published to the Online Store / Headless sales channel in Shopify Admin.`}
-                  </p>
-                </div>
+                  <div className="space-y-2">
+                    <h3 className="text-xl font-heading font-extrabold text-[#0f172a] tracking-tight">
+                      Products are temporarily unavailable. Please try again.
+                    </h3>
+                  </div>
 
-                <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
-                  <button
-                    type="button"
-                    onClick={() => loadLiveProducts(false)}
-                    disabled={isRefreshingCatalog}
-                    className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-2 shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
-                  >
-                    <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingCatalog ? 'animate-spin' : ''}`} />
-                    <span>{isRefreshingCatalog ? 'Connecting...' : 'Check Connection'}</span>
-                  </button>
-
-                  <a
-                    href={`https://${SHOPIFY_STORE_DOMAIN}/admin`}
-                    target="_blank"
-                    rel="noopener noreferrer"
-                    className="px-5 py-2.5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer shadow-xs focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
-                  >
-                    Open Shopify Admin
-                  </a>
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => loadLiveProducts(false)}
+                      disabled={isRefreshingCatalog}
+                      className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-2 shadow-xs disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingCatalog ? 'animate-spin' : ''}`} />
+                      <span>{isRefreshingCatalog ? 'Retrying...' : 'Retry'}</span>
+                    </button>
+                  </div>
                 </div>
-              </div>
+              ) : (
+                <div className="py-20 text-center space-y-5 max-w-lg mx-auto">
+                  <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center mx-auto text-[#64748b] shadow-xs">
+                    <ShoppingBag className="w-8 h-8" />
+                  </div>
+
+                  <div className="space-y-2">
+                    <h3 className="text-xl font-heading font-extrabold text-[#0f172a] tracking-tight">
+                      No products are available right now.
+                    </h3>
+                  </div>
+
+                  <div className="flex flex-wrap items-center justify-center gap-2 pt-2">
+                    <button
+                      type="button"
+                      onClick={() => loadLiveProducts(false)}
+                      disabled={isRefreshingCatalog}
+                      className="px-5 py-2.5 rounded-xl bg-[#0f172a] hover:bg-slate-800 text-white text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer flex items-center gap-2 shadow-xs disabled:opacity-50 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
+                    >
+                      <RefreshCw className={`w-3.5 h-3.5 ${isRefreshingCatalog ? 'animate-spin' : ''}`} />
+                      <span>{isRefreshingCatalog ? 'Refreshing...' : 'Refresh'}</span>
+                    </button>
+                  </div>
+                </div>
+              )
             ) : filteredProducts.length === 0 ? (
               <div className="py-20 text-center space-y-4">
                 <div className="w-16 h-16 rounded-full bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center mx-auto text-[#64748b]">
