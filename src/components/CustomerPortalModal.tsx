@@ -110,52 +110,35 @@ const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
         <div className="p-6 overflow-y-auto space-y-6">
           {activeTab === 'account' ? (
             <div className="space-y-6">
-              {/* If NOT configured, display truthful configuration message */}
+              {/* If NOT configured, display concise shopper-facing unavailable message */}
               {!isConfigured ? (
                 <div className="p-5 rounded-2xl bg-amber-50/80 border border-amber-200 space-y-3">
                   <div className="flex items-center gap-2 text-xs font-mono font-bold text-amber-900 uppercase">
                     <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0" />
-                    <span>Configuration Notice — Hosted Customer Accounts</span>
+                    <span>Account Access</span>
                   </div>
-                  <p className="text-xs text-amber-900/90 leading-relaxed font-sans">
-                    The official Shopify customer-account URL has not been configured in the storefront environment variables.
+                  <p className="text-xs text-amber-900/90 leading-relaxed font-sans font-medium">
+                    Account access is temporarily unavailable. Please try again later.
                   </p>
-                  <p className="text-xs text-[#64748b] leading-relaxed font-sans">
-                    To preserve buyer security, this storefront delegates sign-in, account creation, and passwordless authentication exclusively to Shopify-hosted customer accounts. We do not invent an account URL or infer it from the storefront domain.
-                  </p>
-
-                  <div className="p-3.5 rounded-xl bg-white/80 border border-amber-200 space-y-2 text-xs font-mono text-[#0f172a]">
-                    <div className="font-bold text-[#0f172a] uppercase text-[11px]">
-                      How to configure SHOPIFY_CUSTOMER_ACCOUNT_URL:
-                    </div>
-                    <ol className="list-decimal list-inside space-y-1 text-[11px] text-[#64748b]">
-                      <li>Log in to your Shopify Admin for this store.</li>
-                      <li>Navigate to <strong>Settings</strong> &rarr; <strong>Customer accounts</strong>.</li>
-                      <li>Ensure <strong>New customer accounts</strong> is enabled.</li>
-                      <li>Copy the generated Customer Account URL (e.g. <code className="bg-[#f8fafc] border border-[#e2e8f0] px-1 py-0.5 rounded text-[#0f172a] font-semibold">https://shopify.com/&lt;store-id&gt;/account</code> or custom subdomain).</li>
-                      <li>Set <code className="bg-[#f8fafc] border border-[#e2e8f0] px-1 py-0.5 rounded text-[#0f172a] font-semibold">SHOPIFY_CUSTOMER_ACCOUNT_URL</code> in your Vercel or development environment variables.</li>
-                    </ol>
-                  </div>
-
                   <div className="pt-2 border-t border-amber-200/60 text-xs text-[#64748b] space-y-1">
                     <p className="font-medium text-[#0f172a]">
                       Already placed an order?
                     </p>
                     <p>
-                      You do not need an account to track recent orders. Use the secure <strong>Order Status</strong> link sent directly in your Shopify order confirmation email.
+                      You can still use the order status link sent in your confirmation email to view your order details.
                     </p>
                   </div>
                 </div>
               ) : (
-                /* Configured state: Direct Access & Real Authentication Explanation */
+                /* Configured state: Direct Access & Hosted Authentication Explanation */
                 <div className="space-y-4">
                   <div className="p-5 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] space-y-3 shadow-xs">
                     <div className="flex items-center gap-2 text-xs font-mono font-bold text-[#0f172a] uppercase">
                       <ShieldCheck className="w-4 h-4 text-emerald-600" />
-                      <span>Official Shopify-Hosted Customer Accounts</span>
+                      <span>Shopify-Hosted Customer Accounts</span>
                     </div>
                     <p className="text-xs text-[#64748b] leading-relaxed">
-                      Sanelow Music uses official Shopify customer accounts. All authentication, orders, shipping addresses, and sign-out sessions are securely hosted by Shopify.
+                      Sanelow Music uses Shopify customer accounts. Sign-in, orders, and shipping addresses are securely hosted by Shopify.
                     </p>
 
                     <div className="grid grid-cols-1 sm:grid-cols-2 gap-3 pt-2">
@@ -165,17 +148,17 @@ const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
                           <span>Emailed One-Time Codes</span>
                         </div>
                         <p className="text-[11px] text-[#64748b] leading-normal">
-                          No passwords required. Enter the email used at checkout to receive a secure 6-digit verification code.
+                          No passwords required. Enter the email used at checkout to receive a 6-digit verification code.
                         </p>
                       </div>
 
                       <div className="p-3 rounded-xl bg-white border border-[#e2e8f0] space-y-1 shadow-xs">
                         <div className="flex items-center gap-1.5 text-xs font-bold text-[#0f172a]">
                           <FileText className="w-3.5 h-3.5 text-red-600" />
-                          <span>Verified Order History</span>
+                          <span>Order History</span>
                         </div>
                         <p className="text-[11px] text-[#64748b] leading-normal">
-                          Access full order history, printable receipts, and live courier tracking links once recorded by the carrier.
+                          View your past orders, receipts, and any available shipping details in your account.
                         </p>
                       </div>
 
@@ -185,17 +168,17 @@ const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
                           <span>Sign Out Inside Shopify</span>
                         </div>
                         <p className="text-[11px] text-[#64748b] leading-normal">
-                          For this hosted-only release, sign out directly within your hosted Shopify account pages.
+                          Sign out directly within your hosted Shopify account pages when finished.
                         </p>
                       </div>
 
                       <div className="p-3 rounded-xl bg-white border border-[#e2e8f0] space-y-1 shadow-xs">
                         <div className="flex items-center gap-1.5 text-xs font-bold text-[#0f172a]">
                           <HelpCircle className="w-3.5 h-3.5 text-red-600" />
-                          <span>Storefront Session Note</span>
+                          <span>Separate Account Portal</span>
                         </div>
                         <p className="text-[11px] text-[#64748b] leading-normal">
-                          Hosted authentication does not create a signed-in state inside this custom React storefront.
+                          Opening your account takes you to Shopify in a new browser tab.
                         </p>
                       </div>
                     </div>
@@ -208,11 +191,8 @@ const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
                         Sign In or Create Account
                       </h4>
                       <p className="text-xs text-[#64748b] mt-0.5">
-                        Delegated to your store's verified Shopify customer-account portal.
+                        Continue to your Shopify-hosted customer account portal.
                       </p>
-                      <div className="text-[11px] font-mono text-[#64748b] mt-1 truncate max-w-sm">
-                        {customerAccountUrl}
-                      </div>
                     </div>
                     <a
                       id="customer-portal-open-link"
@@ -228,7 +208,7 @@ const CustomerPortalModalContent: React.FC<CustomerPortalModalContentProps> = ({
 
                   <div className="flex items-center justify-center gap-2 text-[11px] font-mono text-[#64748b]">
                     <Lock className="w-3.5 h-3.5 text-[#64748b]" />
-                    <span>Protected by Shopify TLS 1.3 encryption</span>
+                    <span>Hosted securely by Shopify</span>
                   </div>
                 </div>
               )}

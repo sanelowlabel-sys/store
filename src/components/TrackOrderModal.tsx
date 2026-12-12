@@ -68,19 +68,19 @@ export const TrackOrderModal: React.FC<TrackOrderModalProps> = ({
         <div className="p-4 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] space-y-2.5 text-xs text-[#64748b] shadow-xs">
           <div className="font-bold text-[#0f172a] flex items-center gap-1.5">
             <Mail className="w-4 h-4 text-red-600 shrink-0" />
-            <span>Method 1: Your Order Confirmation Email (Fastest)</span>
+            <span>Method 1: Your Order Confirmation Email</span>
           </div>
           <p className="leading-relaxed">
-            Every order completed through Shopify checkout generates an instant confirmation email with a private, unique <strong>Order Status</strong> link.
+            Your order confirmation email includes a link to view your order status page.
           </p>
           <div className="p-3 rounded-xl bg-white border border-[#e2e8f0] space-y-1.5 text-[11px] font-mono text-[#64748b] shadow-xs">
             <div className="flex items-center gap-2 text-[#0f172a] font-bold">
               <Package className="w-3.5 h-3.5 text-emerald-600" />
-              <span>How your tracking updates:</span>
+              <span>Checking your order email:</span>
             </div>
-            <div>1. Open your email from Sanelow Music / Shopify.</div>
-            <div>2. Click the <strong>&ldquo;View your order&rdquo;</strong> button.</div>
-            <div>3. As soon as the carrier registers dispatch, live courier tracking numbers and waybill links appear on that page.</div>
+            <div>1. Open your confirmation email from Sanelow Music.</div>
+            <div>2. Select <strong>&ldquo;View your order&rdquo;</strong> to open your order page.</div>
+            <div>3. Any available shipment or tracking information for your order will appear there.</div>
           </div>
         </div>
 
@@ -88,46 +88,44 @@ export const TrackOrderModal: React.FC<TrackOrderModalProps> = ({
         <div className="p-4 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] space-y-2.5 text-xs text-[#64748b] shadow-xs">
           <div className="font-bold text-[#0f172a] flex items-center gap-1.5">
             <ShieldCheck className="w-4 h-4 text-emerald-600 shrink-0" />
-            <span>Method 2: Shopify-Hosted Customer Account</span>
+            <span>Method 2: Customer Account</span>
           </div>
-          <p className="leading-relaxed">
-            Sign in to view all your past orders, delivery addresses, and shipment milestones in one place using passwordless 6-digit email codes.
-          </p>
 
           {isConfigured ? (
-            <div className="pt-1">
-              <a
-                id="track-order-open-account-btn"
-                href={customerAccountUrl}
-                target="_blank"
-                rel="noopener noreferrer"
-                className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
-              >
-                <span>Open Shopify Account & Orders</span>
-                <ExternalLink className="w-3.5 h-3.5" />
-              </a>
-              <div className="text-[10px] font-mono text-[#64748b] mt-1.5 text-center truncate">
-                {customerAccountUrl}
-              </div>
-            </div>
-          ) : (
-            <div className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-[11px] text-amber-900 space-y-1">
-              <div className="font-bold flex items-center gap-1">
-                <AlertTriangle className="w-3.5 h-3.5 text-amber-600 shrink-0" />
-                <span>Account URL Not Yet Configured</span>
-              </div>
-              <p className="text-[#64748b]">
-                <code className="font-semibold text-[#0f172a]">SHOPIFY_CUSTOMER_ACCOUNT_URL</code> has not been configured in the storefront environment yet. Please use the direct tracking link in your Shopify confirmation email.
+            <>
+              <p className="leading-relaxed">
+                Sign in with a one-time email verification code to view your past orders and saved delivery addresses.
               </p>
-              {onOpenCustomerPortal && (
-                <button
-                  type="button"
-                  onClick={onOpenCustomerPortal}
-                  className="text-red-600 font-bold underline hover:text-red-700 pt-0.5 inline-block cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded"
+              <div className="pt-1">
+                <a
+                  id="track-order-open-account-btn"
+                  href={customerAccountUrl}
+                  target="_blank"
+                  rel="noopener noreferrer"
+                  className="w-full py-2.5 px-4 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider flex items-center justify-center gap-2 transition-all shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 focus-visible:ring-offset-2 motion-reduce:transition-none"
                 >
-                  View Setup Instructions
-                </button>
-              )}
+                  <span>Open Shopify Account & Orders</span>
+                  <ExternalLink className="w-3.5 h-3.5" />
+                </a>
+              </div>
+            </>
+          ) : (
+            <div className="p-3.5 rounded-xl bg-amber-50 border border-amber-200 text-xs text-amber-900 space-y-2">
+              <div className="flex items-start gap-2">
+                <AlertTriangle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                <p className="leading-relaxed">
+                  Order tracking is temporarily unavailable. Check your order emails for any tracking information, or contact us for help.
+                </p>
+              </div>
+              <div>
+                <a
+                  href={`mailto:${STORE_CONTACT_EMAIL}`}
+                  className="inline-flex items-center gap-1.5 font-semibold text-red-700 underline hover:text-red-800 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 rounded"
+                >
+                  <Mail className="w-3.5 h-3.5 shrink-0" />
+                  <span>{STORE_CONTACT_EMAIL}</span>
+                </a>
+              </div>
             </div>
           )}
         </div>
@@ -139,7 +137,7 @@ export const TrackOrderModal: React.FC<TrackOrderModalProps> = ({
             <span>Authentic Tracking Policy</span>
           </div>
           <p className="leading-relaxed">
-            Tracking numbers and carrier updates become available once physical fulfillment is registered by the dispatch facility in Shopify. Carrier milestone sync depends on carrier API availability. Printify and apparel manufacturing updates sync when official fulfillment events are posted. We do not invent simulated tracking data.
+            Tracking details depend on the shipping method for your order and are only displayed when provided by the carrier.
           </p>
         </div>
 
