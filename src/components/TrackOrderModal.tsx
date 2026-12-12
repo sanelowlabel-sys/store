@@ -1,4 +1,4 @@
-import React from 'react';
+import React, { useEffect, useRef, useCallback } from 'react';
 import {
   X,
   Truck,
@@ -10,34 +10,250 @@ import {
   Clock,
 } from 'lucide-react';
 import { SHOPIFY_CUSTOMER_ACCOUNT_URL, STORE_CONTACT_EMAIL } from '../lib/shopify';
+import {
+  acquireOverlayRestrictions,
+  findClosestDialog,
+  getActiveModalStack,
+  getTabbableElements,
+  hasHigherActiveModal,
+  isDialogStillMountedAndVisible,
+  isElementHiddenOrInert,
+  isModalTopmost,
+  isUsableFocusRestoreTarget,
+  type FallbackFocusTarget,
+} from '../lib/overlay-restrictions';
 
 interface TrackOrderModalProps {
   isOpen: boolean;
   onClose: () => void;
   customerAccountUrl?: string;
   onOpenCustomerPortal?: () => void;
+  fallbackFocusTarget?: FallbackFocusTarget;
 }
 
 export const TrackOrderModal: React.FC<TrackOrderModalProps> = ({
   isOpen,
   onClose,
   customerAccountUrl = SHOPIFY_CUSTOMER_ACCOUNT_URL,
-  onOpenCustomerPortal,
+  onOpenCustomerPortal: _onOpenCustomerPortal,
+  fallbackFocusTarget,
 }) => {
+  const overlayRef = useRef<HTMLDivElement | null>(null);
+  const modalRef = useRef<HTMLDivElement | null>(null);
+  const closeButtonRef = useRef<HTMLButtonElement | null>(null);
+  const previousFocusRef = useRef<HTMLElement | null>(null);
+  const fallbackFocusTargetRef = useRef<FallbackFocusTarget | undefined>(fallbackFocusTarget);
+  if (isOpen) {
+    fallbackFocusTargetRef.current = fallbackFocusTarget;
+  }
+
+  const onCloseRef = useRef(onClose);
+  onCloseRef.current = onClose;
+
+  const handleClose = useCallback(() => {
+    onCloseRef.current();
+  }, []);
+
+  // Modal dialog focus management, scoped Escape, Tab containment, and background isolation
+  useEffect(() => {
+    if (!isOpen || typeof document === 'undefined') return;
+
+    const modalEl = modalRef.current;
+    const overlayEl = overlayRef.current;
+    if (!modalEl || !overlayEl) return;
+
+    const activeBeforeOpen = document.activeElement as HTMLElement | null;
+    if (
+      activeBeforeOpen &&
+      activeBeforeOpen !== document.body &&
+      activeBeforeOpen !== document.documentElement &&
+      !modalEl.contains(activeBeforeOpen)
+    ) {
+      previousFocusRef.current = activeBeforeOpen;
+    } else if (
+      !activeBeforeOpen ||
+      activeBeforeOpen === document.body ||
+      activeBeforeOpen === document.documentElement
+    ) {
+      previousFocusRef.current = null;
+    }
+
+    const initialStack = getActiveModalStack();
+    const selfIdx = initialStack.indexOf(modalEl);
+    const existingUnderlyingModals = new Set<HTMLElement>(
+      selfIdx !== -1
+        ? initialStack.slice(0, selfIdx)
+        : initialStack.filter((m) => m !== modalEl && !modalEl.contains(m))
+    );
+
+    const restrictionsHandle = acquireOverlayRestrictions({
+      overlayEl,
+      doc: document,
+      lockScroll: true,
+      ownerLabel: 'track-order-modal',
+    });
+
+    const moveInitialFocus = () => {
+      const closeBtn = closeButtonRef.current;
+      if (closeBtn && !closeBtn.disabled && !isElementHiddenOrInert(closeBtn, modalEl)) {
+        closeBtn.focus();
+        return;
+      }
+      const tabbables = getTabbableElements(modalEl);
+      if (tabbables.length > 0) {
+        tabbables[0].focus();
+        return;
+      }
+      modalEl.focus();
+    };
+    moveInitialFocus();
+
+    const handleKeyDown = (e: KeyboardEvent) => {
+      if (
+        e.defaultPrevented ||
+        (e as unknown as { isComposing?: boolean }).isComposing ||
+        e.keyCode === 229
+      ) {
+        return;
+      }
+      if (!isModalTopmost(modalEl)) {
+        return;
+      }
+
+      if (e.key === 'Escape') {
+        const target = e.target as HTMLElement | null;
+        const activeEl = document.activeElement as HTMLElement | null;
+        const targetDialog = findClosestDialog(target);
+        if (targetDialog && targetDialog !== modalEl) {
+          return;
+        }
+        const isDocumentTarget =
+          target === document.body ||
+          target === document.documentElement ||
+          (target as unknown) === document;
+        if (target && !overlayEl.contains(target) && !isDocumentTarget) {
+          return;
+        }
+        if (
+          target?.getAttribute?.('aria-expanded') === 'true' ||
+          activeEl?.getAttribute?.('aria-expanded') === 'true'
+        ) {
+          return;
+        }
+        e.preventDefault();
+        e.stopPropagation();
+        handleClose();
+        return;
+      }
+
+      if (e.key === 'Tab') {
+        if (e.altKey || e.ctrlKey || e.metaKey) return;
+        const tabbables = getTabbableElements(modalEl);
+        if (tabbables.length === 0) {
+          e.preventDefault();
+          modalEl.focus();
+          return;
+        }
+
+        const activeEl = document.activeElement as HTMLElement | null;
+        const first = tabbables[0];
+        const last = tabbables[tabbables.length - 1];
+
+        if (!activeEl || !modalEl.contains(activeEl)) {
+          e.preventDefault();
+          (e.shiftKey ? last : first).focus();
+          return;
+        }
+
+        if (e.shiftKey) {
+          if (activeEl === first || activeEl === modalEl) {
+            e.preventDefault();
+            last.focus();
+          }
+        } else if (activeEl === last) {
+          e.preventDefault();
+          first.focus();
+        }
+      }
+    };
+
+    const handleFocusIn = (e: FocusEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (!target) return;
+      if (modalEl.contains(target)) return;
+      if (!isModalTopmost(modalEl)) return;
+      const targetDialog = findClosestDialog(target);
+      if (targetDialog && targetDialog !== modalEl) return;
+      moveInitialFocus();
+    };
+
+    document.addEventListener('keydown', handleKeyDown);
+    document.addEventListener('focusin', handleFocusIn);
+
+    return () => {
+      document.removeEventListener('keydown', handleKeyDown);
+      document.removeEventListener('focusin', handleFocusIn);
+
+      restrictionsHandle.release();
+
+      // During StrictMode simulated cleanup while still mounted & visible, preserve opener ref without bouncing focus.
+      if (isDialogStillMountedAndVisible(modalEl)) {
+        return;
+      }
+
+      const opener = previousFocusRef.current;
+      previousFocusRef.current = null;
+      const fallbackResolver = fallbackFocusTargetRef.current;
+
+      if (hasHigherActiveModal(modalEl, existingUnderlyingModals)) {
+        return;
+      }
+
+      if (opener && isUsableFocusRestoreTarget(opener, modalEl)) {
+        opener.focus();
+        return;
+      }
+
+      const activeModals = getActiveModalStack();
+      const remainingModals = activeModals.filter((m) => m !== modalEl && !modalEl.contains(m));
+      const topRemainingModal = remainingModals[remainingModals.length - 1];
+      if (topRemainingModal) {
+        const nextFocusTarget =
+          getTabbableElements(topRemainingModal)[0] ||
+          (topRemainingModal.tabIndex >= 0 ? topRemainingModal : null);
+        nextFocusTarget?.focus();
+        return;
+      }
+
+      const rawFallback =
+        typeof fallbackResolver === 'function' ? fallbackResolver() : fallbackResolver;
+      const candidates = Array.isArray(rawFallback) ? rawFallback : [rawFallback];
+      for (const candidate of candidates) {
+        if (candidate && isUsableFocusRestoreTarget(candidate, modalEl)) {
+          candidate.focus();
+          return;
+        }
+      }
+    };
+  }, [isOpen, handleClose]);
+
   if (!isOpen) return null;
 
   const isConfigured = Boolean(customerAccountUrl && customerAccountUrl.trim().length > 0);
 
   return (
     <div
-      role="dialog"
-      aria-modal="true"
-      aria-labelledby="track-order-title"
+      ref={overlayRef}
       className="fixed inset-0 z-50 flex items-center justify-center p-3 sm:p-6 lg:p-8 bg-black/60 backdrop-blur-xs overflow-y-auto animate-in fade-in duration-200"
     >
       <div
+        ref={modalRef}
         id="track-order-dialog"
-        className="relative w-full max-w-lg rounded-2xl sm:rounded-3xl bg-white border border-[#e2e8f0] text-[#0f172a] p-6 sm:p-8 shadow-2xl space-y-6 my-auto font-sans"
+        role="dialog"
+        aria-modal="true"
+        aria-labelledby="track-order-title"
+        tabIndex={-1}
+        className="relative w-full max-w-lg rounded-2xl sm:rounded-3xl bg-white border border-[#e2e8f0] text-[#0f172a] p-6 sm:p-8 shadow-2xl space-y-6 my-auto font-sans focus-visible:outline-none"
         onClick={(e) => e.stopPropagation()}
       >
         {/* Header */}
@@ -56,7 +272,10 @@ export const TrackOrderModal: React.FC<TrackOrderModalProps> = ({
             </div>
           </div>
           <button
-            onClick={onClose}
+            ref={closeButtonRef}
+            id="close-track-order-modal-btn"
+            type="button"
+            onClick={handleClose}
             className="p-1.5 rounded-lg text-[#64748b] hover:text-[#0f172a] hover:bg-[#f8fafc] transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600"
             aria-label="Close dialog"
           >
