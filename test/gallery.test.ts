@@ -145,23 +145,161 @@ describe('Gallery Draft Regressions', () => {
     );
   });
 
-  test('2. Every selected revised original and optimized WebP derivative exists on disk with valid measured portrait dimensions', () => {
-    const imagesDir = path.join(process.cwd(), 'src', 'assets', 'images');
+  function readWebpDimensions(buf: Buffer): { width: number; height: number; chunkType: 'VP8 ' | 'VP8L' | 'VP8X' } {
+    if (
+      buf.length < 16 ||
+      buf.toString('ascii', 0, 4) !== 'RIFF' ||
+      buf.toString('ascii', 8, 12) !== 'WEBP'
+    ) {
+      throw new Error('Invalid WebP file: missing RIFF/WEBP container header');
+    }
+
+    const chunkType = buf.toString('ascii', 12, 16);
+    if (chunkType === 'VP8 ') {
+      if (buf.length < 30 || buf[23] !== 0x9d || buf[24] !== 0x01 || buf[25] !== 0x2a) {
+        throw new Error('Invalid VP8 WebP bitstream: missing keyframe signature');
+      }
+      return {
+        width: buf.readUInt16LE(26) & 0x3fff,
+        height: buf.readUInt16LE(28) & 0x3fff,
+        chunkType: 'VP8 ',
+      };
+    }
+
+    if (chunkType === 'VP8L') {
+      if (buf.length < 25 || buf[20] !== 0x2f) {
+        throw new Error('Invalid VP8L WebP bitstream: missing signature byte');
+      }
+      const bits = buf.readUInt32LE(21);
+      return {
+        width: (bits & 0x3fff) + 1,
+        height: ((bits >> 14) & 0x3fff) + 1,
+        chunkType: 'VP8L',
+      };
+    }
+
+    if (chunkType === 'VP8X') {
+      if (buf.length < 30) {
+        throw new Error('Invalid VP8X WebP header: truncated canvas size');
+      }
+      return {
+        width: 1 + (buf[24] | (buf[25] << 8) | (buf[26] << 16)),
+        height: 1 + (buf[27] | (buf[28] << 8) | (buf[29] << 16)),
+        chunkType: 'VP8X',
+      };
+    }
+
+    throw new Error(`Unsupported or missing WebP image chunk: ${JSON.stringify(chunkType)}`);
+  }
+
+  function validateCommittedGalleryDerivatives(imagesDir: string) {
+    assert.equal(GALLERY_ITEMS.length, 23);
     for (const item of GALLERY_ITEMS) {
-      const origPath = path.join(imagesDir, item.originalFilename);
       const derivPath = path.join(imagesDir, item.derivativeFilename);
 
-      assert.equal(fs.existsSync(origPath), true, `Missing revised asset: ${item.originalFilename}`);
       assert.equal(fs.existsSync(derivPath), true, `Missing WebP derivative: ${item.derivativeFilename}`);
 
       const derivStat = fs.statSync(derivPath);
       assert.equal(derivStat.size, item.derivativeBytes, `Byte mismatch for ${item.derivativeFilename}`);
+
+      const derivBuf = fs.readFileSync(derivPath);
+      const actualDims = readWebpDimensions(derivBuf);
+      assert.ok(actualDims.width > 0 && actualDims.height > 0, `Invalid dimensions for ${item.derivativeFilename}`);
+      assert.equal(
+        actualDims.width,
+        item.width,
+        `Decoded WebP width (${actualDims.width}) must match manifest width (${item.width}) for ${item.derivativeFilename}`
+      );
+      assert.equal(
+        actualDims.height,
+        item.height,
+        `Decoded WebP height (${actualDims.height}) must match manifest height (${item.height}) for ${item.derivativeFilename}`
+      );
       assert.equal(item.width, 600);
       assert.equal(item.height, 894);
+
+      // Preserve authoring-original provenance metadata without requiring original JPGs on disk in runtime CI
+      assert.match(item.originalFilename, /^gallery_look_.*\.jpg$/);
       assert.equal(item.originalWidth, 848);
       assert.equal(item.originalHeight, 1264);
-      assert.notEqual(item.originalWidth / item.originalHeight, 2 / 3, 'Must preserve measured 848x1264 geometry instead of assuming 2:3');
+      assert.notEqual(
+        item.originalWidth / item.originalHeight,
+        2 / 3,
+        'Must preserve provenance 848x1264 geometry instead of assuming 2:3'
+      );
     }
+  }
+
+  test('2. Every committed WebP derivative exists on disk with matching byte size, decoded header dimensions, and manifest provenance', () => {
+    const imagesDir = path.join(process.cwd(), 'src', 'assets', 'images');
+    validateCommittedGalleryDerivatives(imagesDir);
+
+    // Portability regression: runtime CI validation succeeds when ONLY the 23 WebP derivatives are present (no JPG originals)
+    const tmpImagesRoot = fs.mkdtempSync(path.join(os.tmpdir(), 'sanelow-gallery-webp-only-'));
+    try {
+      for (const item of GALLERY_ITEMS) {
+        fs.copyFileSync(
+          path.join(imagesDir, item.derivativeFilename),
+          path.join(tmpImagesRoot, item.derivativeFilename)
+        );
+      }
+      validateCommittedGalleryDerivatives(tmpImagesRoot);
+
+      // Must fail loudly if a required runtime WebP derivative is missing
+      const firstDerivPath = path.join(tmpImagesRoot, GALLERY_ITEMS[0].derivativeFilename);
+      const originalBytes = fs.readFileSync(firstDerivPath);
+      fs.rmSync(firstDerivPath);
+      assert.throws(
+        () => validateCommittedGalleryDerivatives(tmpImagesRoot),
+        /Missing WebP derivative/
+      );
+
+      // Must fail loudly if WebP bytes have mismatched dimensions (e.g. altered VP8 dimensions)
+      const badDimBuf = Buffer.from(originalBytes);
+      badDimBuf.writeUInt16LE(599, 26);
+      fs.writeFileSync(firstDerivPath, badDimBuf);
+      assert.throws(
+        () => validateCommittedGalleryDerivatives(tmpImagesRoot),
+        /Decoded WebP width \(599\) must match manifest width \(600\)/
+      );
+
+      // Must fail loudly if WebP byte size mismatches manifest derivativeBytes
+      fs.writeFileSync(firstDerivPath, Buffer.concat([originalBytes, Buffer.from([0])]));
+      assert.throws(
+        () => validateCommittedGalleryDerivatives(tmpImagesRoot),
+        /Byte mismatch/
+      );
+
+      // Must reject corrupt / non-WebP containers rather than guessing dimensions
+      fs.writeFileSync(firstDerivPath, Buffer.alloc(originalBytes.length, 0));
+      assert.throws(
+        () => validateCommittedGalleryDerivatives(tmpImagesRoot),
+        /Invalid WebP file/
+      );
+    } finally {
+      fs.rmSync(tmpImagesRoot, { recursive: true, force: true });
+    }
+
+    // Verify VP8L and VP8X header decoding and error handling
+    const vp8lBuf = Buffer.alloc(25);
+    vp8lBuf.write('RIFF', 0, 'ascii');
+    vp8lBuf.write('WEBP', 8, 'ascii');
+    vp8lBuf.write('VP8L', 12, 'ascii');
+    vp8lBuf[20] = 0x2f;
+    vp8lBuf.writeUInt32LE(((600 - 1) & 0x3fff) | (((894 - 1) & 0x3fff) << 14), 21);
+    assert.deepEqual(readWebpDimensions(vp8lBuf), { width: 600, height: 894, chunkType: 'VP8L' });
+
+    const vp8xBuf = Buffer.alloc(30);
+    vp8xBuf.write('RIFF', 0, 'ascii');
+    vp8xBuf.write('WEBP', 8, 'ascii');
+    vp8xBuf.write('VP8X', 12, 'ascii');
+    vp8xBuf[24] = (600 - 1) & 0xff;
+    vp8xBuf[25] = ((600 - 1) >> 8) & 0xff;
+    vp8xBuf[26] = ((600 - 1) >> 16) & 0xff;
+    vp8xBuf[27] = (894 - 1) & 0xff;
+    vp8xBuf[28] = ((894 - 1) >> 8) & 0xff;
+    vp8xBuf[29] = ((894 - 1) >> 16) & 0xff;
+    assert.deepEqual(readWebpDimensions(vp8xBuf), { width: 600, height: 894, chunkType: 'VP8X' });
   });
 
   test('3. All 23 revised entries are full-length model-led styling concepts recording all featured garments and honest fidelity notes', () => {
