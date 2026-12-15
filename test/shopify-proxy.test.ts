@@ -33,9 +33,13 @@ function createMockHttp({
     statusCode: 200,
     headers: {} as Record<string, string>,
     body: '',
+    ended: false,
   };
 
   const res: any = {
+    get headersSent() {
+      return resState.ended;
+    },
     get statusCode() {
       return resState.statusCode;
     },
@@ -50,10 +54,19 @@ function createMockHttp({
     },
     end(chunk?: string) {
       if (chunk) resState.body += chunk;
+      resState.ended = true;
     },
   };
 
   return { req, res, resState };
+}
+
+function restoreEnvVar(key: string, previousValue: string | undefined) {
+  if (previousValue === undefined) {
+    delete process.env[key];
+  } else {
+    process.env[key] = previousValue;
+  }
 }
 
 describe('Shopify Proxy Security & Validation Tests', () => {
@@ -202,22 +215,26 @@ describe('Shopify Proxy Security & Validation Tests', () => {
 
   test('9. Admin API tokens (shpat_* / shpca_*) are rejected immediately with 500', async () => {
     const origToken = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
-    process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'shpat_999999999999999999999';
+    try {
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'shpat_999999999999999999999';
 
-    const { req, res, resState } = createMockHttp({
-      body: {
-        operation: 'GetProducts',
-        variables: { first: 10 },
-      },
-    });
+      const { req, res, resState } = createMockHttp({
+        body: {
+          operation: 'GetProducts',
+          variables: { first: 10 },
+        },
+      });
 
-    await handler(req, res);
+      await handler(req, res);
 
-    assert.equal(resState.statusCode, 500);
-    const data = JSON.parse(resState.body);
-    assert.equal(data.error, 'ADMIN_TOKEN_NOT_SUPPORTED');
-
-    process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = origToken;
+      assert.equal(resState.statusCode, 500);
+      assert.equal(resState.ended, true);
+      assert.equal(resState.headers['cache-control'], 'no-store');
+      const data = JSON.parse(resState.body);
+      assert.equal(data.error, 'ADMIN_TOKEN_NOT_SUPPORTED');
+    } finally {
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origToken);
+    }
   });
 
   test('10. Vercel routing regex guarantees static assets and API routes are excluded from catch-all while valid SPA routes target /index', () => {
@@ -251,5 +268,300 @@ describe('Shopify Proxy Security & Validation Tests', () => {
     assert.equal(regex.test('/__unknown-route-check__'), true, 'Unknown path must match catch-all');
     assert.equal(regex.test('/products'), true, '/products without handle must match catch-all');
     assert.equal(regex.test('/collections'), true, '/collections without handle must match catch-all');
+  });
+
+
+  test('11. Outer catch-all returns fixed INTERNAL_SERVER_ERROR payload with no-store header and logs fixed event without sentinel secrets, stack traces, or buyer data', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origConsoleError = console.error;
+
+    const sentinels = [
+      'SENTINEL_FATAL_MESSAGE_991',
+      'SENTINEL_STACK_FRAME_992',
+      'SENTINEL_PRIVATE_TOKEN_993',
+      'SENTINEL_BUYER_EMAIL_994',
+      'SENTINEL_CART_ID_995',
+      'SENTINEL_CHECKOUT_URL_996',
+    ];
+
+    const capturedLogs: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      capturedLogs.push(args);
+    };
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN = 'SENTINEL_PRIVATE_TOKEN_993';
+      delete process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+
+      const { req, res, resState } = createMockHttp({
+        body: {
+          operation: 'GetCart',
+          variables: { cartId: 'gid://shopify/Cart/SENTINEL_CART_ID_995' },
+        },
+      });
+
+      // Force outer catch-all on req.headers lookup inside the private-token buyer-IP branch
+      req.headers = new Proxy(
+        { 'content-type': 'application/json' },
+        {
+          get(target, prop) {
+            if (prop === 'x-vercel-forwarded-for') {
+              const err: any = new Error(
+                'SENTINEL_FATAL_MESSAGE_991 token=SENTINEL_PRIVATE_TOKEN_993 buyer=SENTINEL_BUYER_EMAIL_994'
+              );
+              err.stack = 'Error: SENTINEL_STACK_FRAME_992\n at /srv/api/shopify.ts:974:1';
+              err.context = {
+                cartId: 'SENTINEL_CART_ID_995',
+                checkoutUrl: 'https://checkout.example.invalid/SENTINEL_CHECKOUT_URL_996',
+              };
+              throw err;
+            }
+            return (target as Record<string | symbol, unknown>)[prop];
+          },
+        }
+      );
+
+      await handler(req, res);
+
+      assert.equal(resState.statusCode, 500);
+      assert.equal(resState.ended, true);
+      assert.equal(resState.headers['content-type'], 'application/json');
+      assert.equal(resState.headers['cache-control'], 'no-store');
+
+      const payload = JSON.parse(resState.body);
+      assert.equal(payload.error, 'INTERNAL_SERVER_ERROR');
+      assert.equal(payload.message, 'An unexpected server error occurred in the Shopify proxy.');
+
+      assert.equal(capturedLogs.length, 1);
+      assert.deepEqual(capturedLogs[0], ['[Shopify Proxy]: INTERNAL_SERVER_ERROR']);
+
+      const serializedLogs = JSON.stringify(capturedLogs);
+      for (const sentinel of sentinels) {
+        assert.equal(
+          resState.body.includes(sentinel),
+          false,
+          `Response body must not disclose sentinel "${sentinel}"`
+        );
+        assert.equal(
+          serializedLogs.includes(sentinel),
+          false,
+          `Server logs must not disclose sentinel "${sentinel}"`
+        );
+      }
+    } finally {
+      console.error = origConsoleError;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('12. INVALID_STORE_DOMAIN keeps 500 + no-store + error code using a fixed message without echoing rawDomain', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origConsoleError = console.error;
+    const capturedLogs: unknown[][] = [];
+    console.error = (...args: unknown[]) => {
+      capturedLogs.push(args);
+    };
+
+    const sentinelDomain = 'sentinel-misconfigured-store-884.example.invalid';
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = sentinelDomain;
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_token_123';
+
+      const { req, res, resState } = createMockHttp({
+        body: {
+          operation: 'GetProducts',
+          variables: { first: 10 },
+        },
+      });
+
+      await handler(req, res);
+
+      assert.equal(resState.statusCode, 500);
+      assert.equal(resState.ended, true);
+      assert.equal(resState.headers['content-type'], 'application/json');
+      assert.equal(resState.headers['cache-control'], 'no-store');
+
+      const payload = JSON.parse(resState.body);
+      assert.equal(payload.error, 'INVALID_STORE_DOMAIN');
+      assert.equal(payload.message, 'Store domain configuration is invalid.');
+      assert.equal(resState.body.includes(sentinelDomain), false, 'Response must not reflect configured domain');
+      assert.equal(JSON.stringify(capturedLogs).includes(sentinelDomain), false);
+    } finally {
+      console.error = origConsoleError;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+    }
+  });
+
+  test('13. Forwards mocked catalogue and cart upstream fixtures unchanged with 200 and Cache-Control: no-store', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const catalogueFixture = JSON.stringify({
+        data: {
+          products: {
+            edges: [
+              {
+                node: {
+                  id: 'gid://shopify/Product/101',
+                  title: 'Fixture Heavyweight Tee',
+                  handle: 'fixture-heavyweight-tee',
+                },
+              },
+            ],
+          },
+        },
+      });
+
+      let requestedUrl = '';
+      globalThis.fetch = (async (input: RequestInfo | URL) => {
+        requestedUrl = String(input);
+        return new Response(catalogueFixture, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const catHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 12 } },
+      });
+      await handler(catHttp.req, catHttp.res);
+
+      assert.equal(requestedUrl, 'https://sx71id-uy.myshopify.com/api/2026-10/graphql.json');
+      assert.equal(catHttp.resState.statusCode, 200);
+      assert.equal(catHttp.resState.ended, true);
+      assert.equal(catHttp.resState.headers['cache-control'], 'no-store');
+      assert.equal(catHttp.resState.headers['content-type'], 'application/json');
+      assert.equal(catHttp.resState.body, catalogueFixture);
+
+      // Cart fixture including userErrors/errors passthrough remains unaltered
+      const cartFixture = JSON.stringify({
+        data: {
+          cartCreate: {
+            cart: {
+              id: 'gid://shopify/Cart/fixture-1',
+              checkoutUrl: 'https://sx71id-uy.myshopify.com/cart/c/fixture-1',
+              totalQuantity: 1,
+            },
+            userErrors: [{ field: ['lines', '0'], message: 'Insufficient inventory' }],
+          },
+        },
+      });
+
+      globalThis.fetch = (async () =>
+        new Response(cartFixture, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      const cartHttp = createMockHttp({
+        body: {
+          operation: 'CartCreate',
+          variables: {
+            input: {
+              buyerIdentity: { countryCode: 'ZA' },
+              lines: [{ merchandiseId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+            },
+          },
+        },
+      });
+      await handler(cartHttp.req, cartHttp.res);
+
+      assert.equal(cartHttp.resState.statusCode, 200);
+      assert.equal(cartHttp.resState.ended, true);
+      assert.equal(cartHttp.resState.headers['cache-control'], 'no-store');
+      assert.equal(cartHttp.resState.body, cartFixture);
+    } finally {
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('14. Preserves upstream timeout/fetch-failure 502 contract and 503 missing-token contract with no-store headers and response completion', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      // (a) AbortError timeout returns 502 SHOPIFY_FETCH_FAILED timeout message
+      globalThis.fetch = (async () => {
+        const err = new Error('The operation was aborted');
+        err.name = 'AbortError';
+        throw err;
+      }) as typeof fetch;
+
+      const timeoutHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 10 } },
+      });
+      await handler(timeoutHttp.req, timeoutHttp.res);
+
+      assert.equal(timeoutHttp.resState.statusCode, 502);
+      assert.equal(timeoutHttp.resState.ended, true);
+      assert.equal(timeoutHttp.resState.headers['cache-control'], 'no-store');
+      const timeoutPayload = JSON.parse(timeoutHttp.resState.body);
+      assert.equal(timeoutPayload.error, 'SHOPIFY_FETCH_FAILED');
+      assert.equal(timeoutPayload.message, 'Shopify request timed out after 12s.');
+
+      // (b) Upstream network error returns 502 without leaking exception message
+      globalThis.fetch = (async () => {
+        throw new Error('SENTINEL_NETWORK_REASON_771');
+      }) as typeof fetch;
+
+      const netHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 10 } },
+      });
+      await handler(netHttp.req, netHttp.res);
+
+      assert.equal(netHttp.resState.statusCode, 502);
+      assert.equal(netHttp.resState.ended, true);
+      assert.equal(netHttp.resState.headers['cache-control'], 'no-store');
+      const netPayload = JSON.parse(netHttp.resState.body);
+      assert.equal(netPayload.error, 'SHOPIFY_FETCH_FAILED');
+      assert.equal(netPayload.message, 'Unable to communicate with Shopify Storefront API.');
+      assert.equal(netHttp.resState.body.includes('SENTINEL_NETWORK_REASON_771'), false);
+
+      // (c) Missing tokens preserve 503 SHOPIFY_STOREFRONT_TOKEN_MISSING shape
+      delete process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const missingTokenHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 10 } },
+      });
+      await handler(missingTokenHttp.req, missingTokenHttp.res);
+
+      assert.equal(missingTokenHttp.resState.statusCode, 503);
+      assert.equal(missingTokenHttp.resState.ended, true);
+      assert.equal(missingTokenHttp.resState.headers['cache-control'], 'no-store');
+      const missingPayload = JSON.parse(missingTokenHttp.resState.body);
+      assert.equal(missingPayload.error, 'SHOPIFY_STOREFRONT_TOKEN_MISSING');
+      assert.equal(missingPayload.configured, false);
+      assert.equal(missingPayload.storeDomain, 'sx71id-uy.myshopify.com');
+    } finally {
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
   });
 });
