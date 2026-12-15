@@ -529,7 +529,13 @@ async function mountHeroDom(
 
   const click = async (el: MockElement) => {
     await React.act(async () => {
-      el.dispatchEvent({ type: 'pointerdown', bubbles: true, cancelable: true, button: 0 });
+      el.dispatchEvent({
+        type: 'pointerdown',
+        pointerType: 'mouse',
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
       el.dispatchEvent({ type: 'mousedown', bubbles: true, cancelable: true, button: 0 });
       el.focus();
       el.dispatchEvent({ type: 'mouseup', bubbles: true, cancelable: true, button: 0 });
@@ -545,6 +551,13 @@ async function mountHeroDom(
   const touchTap = async (el: MockElement) => {
     await React.act(async () => {
       const touch = { clientX: 100, clientY: 100 };
+      el.dispatchEvent({
+        type: 'pointerdown',
+        pointerType: 'touch',
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
       el.dispatchEvent({
         type: 'touchstart',
         bubbles: true,
@@ -602,7 +615,7 @@ async function mountHeroDom(
     opts?: { isComposing?: boolean; keyCode?: number; metaKey?: boolean; ctrlKey?: boolean }
   ) => {
     await React.act(async () => {
-      el.dispatchEvent({
+      const notPrevented = el.dispatchEvent({
         type: 'keydown',
         key,
         keyCode: opts?.keyCode,
@@ -612,6 +625,23 @@ async function mountHeroDom(
         bubbles: true,
         cancelable: true,
       });
+      if (
+        notPrevented &&
+        !opts?.isComposing &&
+        !opts?.metaKey &&
+        !opts?.ctrlKey &&
+        el.tagName === 'BUTTON' &&
+        !el.disabled &&
+        (key === 'Enter' || key === ' ')
+      ) {
+        el.dispatchEvent({
+          type: 'click',
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+          detail: 0,
+        });
+      }
     });
   };
 
@@ -619,7 +649,7 @@ async function mountHeroDom(
     el: MockElement,
     start: { x: number; y: number },
     end: { x: number; y: number },
-    optionsSwipe: { touchCount?: number } = {}
+    optionsSwipe: { touchCount?: number; emitMove?: boolean; emitTrailingClick?: boolean } = {}
   ) => {
     const touchCount = optionsSwipe.touchCount ?? 1;
     const touches = Array.from({ length: touchCount }, (_, i) => ({
@@ -628,6 +658,13 @@ async function mountHeroDom(
     }));
     await React.act(async () => {
       el.dispatchEvent({
+        type: 'pointerdown',
+        pointerType: 'touch',
+        bubbles: true,
+        cancelable: true,
+        button: 0,
+      });
+      el.dispatchEvent({
         type: 'touchstart',
         bubbles: true,
         cancelable: true,
@@ -635,6 +672,21 @@ async function mountHeroDom(
         changedTouches: [touches[0]],
       });
     });
+    if (optionsSwipe.emitMove !== false && touchCount === 1) {
+      const midTouch = {
+        clientX: Math.round((start.x + end.x) / 2),
+        clientY: Math.round((start.y + end.y) / 2),
+      };
+      await React.act(async () => {
+        el.dispatchEvent({
+          type: 'touchmove',
+          bubbles: true,
+          cancelable: true,
+          touches: [midTouch],
+          changedTouches: [midTouch],
+        });
+      });
+    }
     await React.act(async () => {
       el.dispatchEvent({
         type: 'touchend',
@@ -643,6 +695,14 @@ async function mountHeroDom(
         touches: [],
         changedTouches: [{ clientX: end.x, clientY: end.y }],
       });
+      if (optionsSwipe.emitTrailingClick) {
+        el.dispatchEvent({
+          type: 'click',
+          bubbles: true,
+          cancelable: true,
+          button: 0,
+        });
+      }
     });
   };
 
@@ -761,7 +821,7 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       assert.ok(heroText.includes('View product details'));
       assert.ok(heroText.includes(GALLERY_COPY.discreetNote));
 
-      // Verify removed eyebrow, look indicators, and gallery CTA remain absent; verify discreet icon-only Pause/Play control
+      // Verify removed eyebrow, look indicators, gallery CTA, and visible pause/play button remain absent
       const lowerText = heroText.toLowerCase();
       assert.equal(lowerText.includes('sanelow music group merch'), false);
       assert.equal(lowerText.includes('south africa'), false);
@@ -774,45 +834,37 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       assert.equal(dom.getById('hero-view-gallery-btn'), null);
       assert.equal(dom.getById('hero-slide-look-label'), null);
       assert.equal(dom.getById('hero-slide-counter'), null);
+      assert.equal(dom.getById('hero-slide-toggle-btn'), null, 'Visible pause/play icon button must be removed on all screen sizes');
 
-      const toggleBtn = dom.getById('hero-slide-toggle-btn')!;
-      assert.ok(toggleBtn, 'Discreet pause/play toggle button must render beside navigation controls');
-      assert.equal(toggleBtn.textContent.trim(), '', 'Toggle button must be icon-only with no visible text');
-      assert.equal(toggleBtn.getAttribute('aria-label'), 'Pause slideshow');
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
+      assert.ok(stageToggleBtn, 'Semantic image-stage toggle button must render');
+      assert.equal(stageToggleBtn.tagName, 'BUTTON');
+      assert.equal(stageToggleBtn.getAttribute('type'), 'button');
+      assert.equal(stageToggleBtn.textContent.trim(), '', 'Image-stage toggle must have no visible text');
+      assert.equal(stageToggleBtn.childNodes.length, 0, 'Image-stage toggle must contain no visible icon chrome');
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
       assert.ok(
-        toggleBtn.className.includes('min-w-[44px]') && toggleBtn.className.includes('min-h-[44px]'),
-        'Toggle button must meet minimum 44px touch target'
+        stageToggleBtn.className.includes('bg-transparent') &&
+          stageToggleBtn.className.includes('border-0') &&
+          stageToggleBtn.className.includes('focus-visible:ring-'),
+        'Image-stage toggle must render without button chrome while showing clear focus ring'
       );
+
       const prevBtn = dom.getById('hero-slide-prev-btn')!;
       const nextBtn = dom.getById('hero-slide-next-btn')!;
-      const controlsRow = toggleBtn.parentElement!;
+      assert.equal(stageToggleBtn.contains(prevBtn), false, 'Previous button must never be nested inside stage toggle');
+      assert.equal(stageToggleBtn.contains(nextBtn), false, 'Next button must never be nested inside stage toggle');
+      const controlsRow = prevBtn.parentElement!;
+      assert.equal(controlsRow.children.length, 2, 'Controls row must contain only Previous and Next sibling buttons');
+      assert.equal(prevBtn.parentElement, nextBtn.parentElement);
       assert.ok(
         controlsRow.className.includes('gap-2') &&
-          controlsRow.className.includes('justify-start') &&
+          controlsRow.className.includes('justify-between') &&
           controlsRow.className.includes('md:justify-end') &&
           controlsRow.className.includes('md:bottom-5') &&
           controlsRow.className.includes('md:right-6'),
-        'Controls row must use >=8px gap (gap-2), left-aligned mobile grouping, and preserved desktop bottom-right placement'
-      );
-      assert.ok(
-        prevBtn.className.includes('order-1') && prevBtn.className.includes('md:order-none'),
-        'Previous arrow stays first on mobile left and restores DOM order on desktop'
-      );
-      assert.ok(
-        toggleBtn.className.includes('order-2') &&
-          toggleBtn.className.includes('md:order-none') &&
-          !toggleBtn.className.includes('absolute') &&
-          !toggleBtn.className.includes('top-[156px]') &&
-          !toggleBtn.className.includes('right-2'),
-        'Pause/Play sits beside left Previous arrow on mobile rather than absolute bottom-right'
-      );
-      assert.ok(
-        nextBtn.className.includes('order-3') &&
-          nextBtn.className.includes('md:order-none') &&
-          nextBtn.className.includes('ml-auto') &&
-          nextBtn.className.includes('md:ml-0'),
-        'Next arrow stays pushed to right on mobile and restores desktop grouping at md+'
+        'Controls row must keep Previous/Next cleanly left/right on mobile and grouped bottom-right on desktop'
       );
       assert.equal(
         findElements(section, (el) => el.hasAttribute('aria-live')).length,
@@ -893,11 +945,17 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
         );
       }
 
-      // Overlay CTAs execute wired actions
+      // Overlay CTAs, arrows, and hero copy must execute without toggling slideshow playback
       await dom.click(dom.getById('hero-shop-catalog-btn')!);
       await dom.click(dom.getById('hero-track-order-btn')!);
+      await dom.click(nextBtn);
+      await dom.click(prevBtn);
+      const headline = findElements(section, (el) => el.tagName === 'H1')[0]!;
+      await dom.click(headline);
       assert.equal(catalogClicks, 1);
       assert.equal(trackOrderClicks, 1);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
     } finally {
       await dom.cleanup();
     }
@@ -920,12 +978,13 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
     );
 
     try {
-      const toggleBtn = dom.getById('hero-slide-toggle-btn')!;
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
       const prevBtn = dom.getById('hero-slide-prev-btn')!;
       const nextBtn = dom.getById('hero-slide-next-btn')!;
       const outsideBtn = dom.getById('outside-btn')!;
 
-      for (const btn of [toggleBtn, prevBtn, nextBtn]) {
+      assert.ok(stageToggleBtn.className.includes('focus-visible:ring-'));
+      for (const btn of [prevBtn, nextBtn]) {
         assert.ok(btn.className.includes('min-w-[44px]') && btn.className.includes('min-h-[44px]'));
         assert.ok(btn.className.includes('focus-visible:ring-'));
       }
@@ -985,26 +1044,37 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
 
     try {
       const section = dom.getById('hero-look-slideshow')!;
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
       const nextBtn = dom.getById('hero-slide-next-btn')!;
 
-      // Vertical scroll gesture (large dy, small dx) must NOT switch slides
+      // Vertical scroll gesture (large dy, small dx) must NOT switch slides or toggle playback
       await dom.swipe(section, { x: 180, y: 120 }, { x: 165, y: 340 });
+      await dom.swipe(stageToggleBtn, { x: 180, y: 120 }, { x: 165, y: 340 }, { emitTrailingClick: true });
       assert.ok(dom.getById('hero-slide-active-image')!.src.includes(GALLERY_ITEMS[0].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
 
       // Small accidental horizontal jitter (< 48px) must NOT switch slides
       await dom.swipe(section, { x: 180, y: 200 }, { x: 150, y: 202 });
       assert.ok(dom.getById('hero-slide-active-image')!.src.includes(GALLERY_ITEMS[0].derivativeFilename));
 
-      // Multi-touch gesture must NOT switch slides
-      await dom.swipe(section, { x: 240, y: 200 }, { x: 120, y: 205 }, { touchCount: 2 });
+      // Multi-touch gesture must NOT switch slides or toggle playback
+      await dom.swipe(
+        stageToggleBtn,
+        { x: 240, y: 200 },
+        { x: 120, y: 205 },
+        { touchCount: 2, emitTrailingClick: true }
+      );
       assert.ok(dom.getById('hero-slide-active-image')!.src.includes(GALLERY_ITEMS[0].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
 
-      // Swipe left advances to Look 02; swipe right returns to Look 01
-      await dom.swipe(section, { x: 240, y: 200 }, { x: 120, y: 205 });
+      // Swipe left advances to Look 02 without toggling playback; swipe right returns to Look 01 without toggling playback
+      await dom.swipe(stageToggleBtn, { x: 240, y: 200 }, { x: 120, y: 205 }, { emitTrailingClick: true });
       assert.ok(dom.getById('hero-slide-active-image')!.src.includes(GALLERY_ITEMS[1].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
 
-      await dom.swipe(section, { x: 120, y: 200 }, { x: 240, y: 208 });
+      await dom.swipe(stageToggleBtn, { x: 120, y: 200 }, { x: 240, y: 208 }, { emitTrailingClick: true });
       assert.ok(dom.getById('hero-slide-active-image')!.src.includes(GALLERY_ITEMS[0].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
 
       // Arrow keys navigate manually without stealing focus, ignoring IME/modifiers
       await dom.focusEl(nextBtn);
@@ -1062,7 +1132,7 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       // 1 active autoplay timer + 1 outgoing transition timer
       assert.equal(motionDom.activeTimers.size, 2);
 
-      // Unmounting mid-transition cleans up autoplay timer, pending transition timer, matchMedia listener, and visibility listener
+      // Unmounting mid-transition cleans up autoplay timer, pending transition timer, matchMedia, visibility, and keydown listeners
       await motionDom.unmount();
       assert.equal(motionDom.activeTimers.size, 0, 'All autoplay and transition timers must clear on unmount');
       assert.equal(motionDom.mediaListeners.length, 0, 'matchMedia listener must clear on unmount');
@@ -1070,6 +1140,11 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
         (motionDom.doc.listeners['visibilitychange'] || []).length,
         0,
         'visibilitychange listener must clear on unmount'
+      );
+      assert.equal(
+        (motionDom.doc.listeners['keydown'] || []).length,
+        0,
+        'document capture keydown listener must clear on unmount'
       );
     } finally {
       await motionDom.cleanup();
@@ -1178,11 +1253,9 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
 
     try {
       const activeSrc = () => dom.getById('hero-slide-active-image')!.src;
-      const section = dom.getById('hero-look-slideshow')!;
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
       const nextBtn = dom.getById('hero-slide-next-btn')!;
       const prevBtn = dom.getById('hero-slide-prev-btn')!;
-      const toggleBtn = dom.getById('hero-slide-toggle-btn')!;
-      const outsideBtn = dom.getById('outside-btn')!;
 
       // Exact 9,000ms boundary check: no advance at 8,999ms, 1 advance at 9,000ms
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
@@ -1201,32 +1274,30 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       await dom.advanceMs(9000);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename), 'Autoplay must wrap from index 22 back to index 0');
 
-      // Manual button click navigates immediately, suspends while button retains focus, and restarts a full 9,000ms interval once focus clears
+      // Manual pointer click navigates immediately, keeps focus without blurring, and restarts a full 9,000ms interval
       await dom.advanceMs(5000);
       await dom.click(nextBtn);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
-      await dom.advanceMs(9500);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Pointer focus on control must keep autoplay suspended');
-      await dom.focusEl(outsideBtn);
+      assert.equal(dom.doc.activeElement, nextBtn);
       await dom.advanceMs(8999);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Clearing focus after manual click must run full 9,000ms interval');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Manual click must restart full 9,000ms interval');
       await dom.advanceMs(1);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
 
-      // Touch swipe navigation restarts a full 9,000ms interval
+      // Touch swipe navigation restarts a full 9,000ms interval without toggling playback
       await dom.advanceMs(6000);
-      await dom.swipe(section, { x: 240, y: 200 }, { x: 120, y: 204 });
+      await dom.swipe(stageToggleBtn, { x: 240, y: 200 }, { x: 120, y: 204 }, { emitTrailingClick: true });
       assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
       await dom.advanceMs(8999);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Swipe must reset full 9,000ms interval');
       await dom.advanceMs(1);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[4].derivativeFilename));
 
-      // Manual navigation while explicitly paused does NOT restart autoplay
-      await dom.click(toggleBtn);
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+      // Manual navigation while explicitly paused via image click/tap does NOT restart autoplay
+      await dom.click(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
       await dom.click(prevBtn);
-      await dom.focusEl(outsideBtn);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
       await dom.advanceMs(27000);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Paused slideshow must stay paused after manual navigation');
@@ -1235,7 +1306,7 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
     }
   });
 
-  it('7. Persists explicit pause, suspends/resumes cleanly on hover, keyboard focus, and hidden tab, and starts paused under reduced motion with Play opt-in', async () => {
+  it('7. Allows clicking/tapping image while hovered to pause/resume immediately, preserves keyboard focus & tab suspension, and supports reduced-motion opt-in', async () => {
     const { HeroBanner } = await import('../src/components/HeroBanner');
 
     const dom = await mountHeroDom(
@@ -1253,75 +1324,83 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
 
     try {
       const section = dom.getById('hero-look-slideshow')!;
-      const toggleBtn = dom.getById('hero-slide-toggle-btn')!;
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
       const shopBtn = dom.getById('hero-shop-catalog-btn')!;
       const outsideBtn = dom.getById('outside-btn')!;
       const activeSrc = () => dom.getById('hero-slide-active-image')!.src;
 
-      // 1. Hover suspends temporarily and resumes with fresh 9,000ms interval on leave
-      await dom.advanceMs(5000);
+      // 1. Hover alone does NOT suspend autoplay so desktop users can click the image to resume without moving pointer away
       await dom.hover(section, true);
-      await dom.advanceMs(25000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename), 'Hover must suspend autoplay');
-      await dom.hover(section, false);
+      await dom.hover(stageToggleBtn, true);
       await dom.advanceMs(8999);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename), 'Unhover must start fresh 9,000ms interval');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
       await dom.advanceMs(1);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Hover-only suspension must be removed');
+
+      // Clicking image pauses while hovered, and clicking image again while still hovered resumes fresh 9,000ms interval immediately
+      await dom.click(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Play slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      await dom.advanceMs(20000);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
+
+      await dom.click(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      await dom.advanceMs(8999);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Resuming on stage image must start fresh 9,000ms interval while pointer stays over hero');
+      await dom.advanceMs(1);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+      await dom.hover(section, false);
 
       // 2. Keyboard focus inside hero suspends temporarily and resumes with fresh 9,000ms interval on exit
       await dom.advanceMs(5000);
       await dom.focusEl(shopBtn);
       await dom.advanceMs(25000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Keyboard focus inside hero must suspend autoplay');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename), 'Keyboard focus inside hero must suspend autoplay');
       await dom.focusEl(outsideBtn);
       await dom.advanceMs(8999);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Leaving focus must start fresh 9,000ms interval');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename), 'Leaving focus must start fresh 9,000ms interval');
       await dom.advanceMs(1);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
       assert.equal(dom.doc.activeElement, outsideBtn);
 
       // 3. Hidden tab suspends temporarily and resumes with fresh 9,000ms interval on visible
       await dom.advanceMs(5000);
       await dom.setTabHidden(true);
       await dom.advanceMs(25000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename), 'Hidden tab must suspend autoplay');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Hidden tab must suspend autoplay');
       await dom.setTabHidden(false);
       await dom.advanceMs(8999);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename), 'Visible tab must start fresh 9,000ms interval');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Visible tab must start fresh 9,000ms interval');
       await dom.advanceMs(1);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[4].derivativeFilename));
 
-      // 4. Explicit pause persists across clearing of hover, focus, and tab-hidden until Play is clicked
-      await dom.click(toggleBtn);
-      assert.equal(toggleBtn.getAttribute('aria-label'), 'Play slideshow');
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+      // 4. Explicit pause persists across focus and tab-hidden clear until user activates image toggle again
+      await dom.touchTap(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Play slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
 
-      await dom.hover(section, true);
-      await dom.hover(section, false);
       await dom.focusEl(shopBtn);
       await dom.focusEl(outsideBtn);
       await dom.setTabHidden(true);
       await dom.setTabHidden(false);
       await dom.advanceMs(30000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Explicit pause must persist after temporary suspensions clear');
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[4].derivativeFilename), 'Explicit pause must persist after temporary suspensions clear');
 
-      // Explicit Play resumes rotation once focus leaves hero
-      await dom.click(toggleBtn);
-      assert.equal(toggleBtn.getAttribute('aria-label'), 'Pause slideshow');
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
-      await dom.advanceMs(15000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename), 'Pointer focus on toggleBtn keeps rotation suspended until focus leaves hero');
-      await dom.focusEl(outsideBtn);
+      // Explicit touch tap resumes rotation immediately without needing a second tap elsewhere
+      await dom.touchTap(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
       await dom.advanceMs(8999);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
-      await dom.advanceMs(1);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[4].derivativeFilename));
+      await dom.advanceMs(1);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[5].derivativeFilename));
     } finally {
       await dom.cleanup();
     }
 
-    // 5. Reduced motion starts paused, and explicit Play enables 9s rotation without animated crossfade
+    // 5. Reduced motion starts paused, and explicit stage toggle enables 9s rotation without animated crossfade
     const reducedDom = await mountHeroDom(
       () =>
         React.createElement('div', null, [
@@ -1336,20 +1415,18 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
     );
 
     try {
-      const toggleBtn = reducedDom.getById('hero-slide-toggle-btn')!;
-      const outsideBtn = reducedDom.getById('outside-btn')!;
+      const stageToggleBtn = reducedDom.getById('hero-slide-stage-toggle-btn')!;
       const activeSrc = () => reducedDom.getById('hero-slide-active-image')!.src;
 
-      assert.equal(toggleBtn.getAttribute('aria-label'), 'Play slideshow');
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Play slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
       await reducedDom.advanceMs(25000);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename), 'Reduced motion must start paused');
 
-      // Explicit Play enables 9s rotation while keeping transitions disabled
-      await reducedDom.click(toggleBtn);
-      assert.equal(toggleBtn.getAttribute('aria-label'), 'Pause slideshow');
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'false');
-      await reducedDom.focusEl(outsideBtn);
+      // Explicit activation starts 9s rotation immediately while keeping animated transitions disabled
+      await reducedDom.click(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
 
       await reducedDom.advanceMs(8999);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
@@ -1367,7 +1444,7 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
     }
   });
 
-  it('8. Suspends autoplay on pointer/touch-focused controls, stays suspended across focus movement inside hero, and keeps explicit pause paused after suspension clears', async () => {
+  it('8. Preserves keyboard focus suspension and non-blurring keyboard toggle while allowing immediate pointer/touch resume and isolating swipes/CTAs/arrows', async () => {
     const fs = await import('node:fs');
     const path = await import('node:path');
     const heroSource = fs.readFileSync(
@@ -1375,14 +1452,23 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       'utf-8'
     );
     assert.equal(
-      heroSource.includes('pointerFocusPendingRef'),
+      heroSource.includes('hero-slide-toggle-btn'),
       false,
-      'HeroBanner.tsx must not bypass focus suspension for pointer/touch input'
+      'HeroBanner.tsx must not render visible pause/play button chrome'
     );
     assert.equal(
-      heroSource.includes('onPointerDownCapture'),
+      heroSource.includes('onMouseEnter'),
       false,
-      'HeroBanner.tsx must not capture pointer/touch events to skip focus suspension'
+      'HeroBanner.tsx must not suspend playback on hover'
+    );
+    assert.equal(
+      heroSource.includes('onMouseLeave'),
+      false,
+      'HeroBanner.tsx must not use hover leave listeners'
+    );
+    assert.ok(
+      heroSource.includes('hero-slide-stage-toggle-btn'),
+      'HeroBanner.tsx must expose semantic image-stage button'
     );
 
     const { HeroBanner } = await import('../src/components/HeroBanner');
@@ -1401,8 +1487,7 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
     );
 
     try {
-      const section = dom.getById('hero-look-slideshow')!;
-      const toggleBtn = dom.getById('hero-slide-toggle-btn')!;
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
       const prevBtn = dom.getById('hero-slide-prev-btn')!;
       const nextBtn = dom.getById('hero-slide-next-btn')!;
       const shopBtn = dom.getById('hero-shop-catalog-btn')!;
@@ -1410,64 +1495,184 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
       const outsideBtn = dom.getById('outside-btn')!;
       const activeSrc = () => dom.getById('hero-slide-active-image')!.src;
 
-      // 1. Pointer focus on hero controls suspends autoplay immediately
-      await dom.click(nextBtn);
-      await dom.advanceMs(300); // settle outgoing transition timer
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
-      assert.equal(dom.doc.activeElement, nextBtn);
-      assert.equal(dom.activeTimers.size, 0, 'Pointer focus inside hero must suspend autoplay');
-      await dom.advanceMs(25000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Autoplay must stay suspended while pointer-focused');
-
-      // 2. Moving focus between hero controls (keyboard and touch) never resumes playback or schedules an interval
+      // 1. Keyboard focus inside hero suspends autoplay and moving between controls keeps it suspended
       await dom.focusEl(shopBtn);
-      assert.equal(dom.doc.activeElement, shopBtn);
-      assert.equal(dom.activeTimers.size, 0, 'Moving focus from nextBtn to shopBtn must not resume playback');
-      await dom.advanceMs(12000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
-
+      assert.equal(dom.activeTimers.size, 0, 'Keyboard focus on CTA must suspend autoplay');
       await dom.focusEl(trackBtn);
-      assert.equal(dom.doc.activeElement, trackBtn);
-      assert.equal(dom.activeTimers.size, 0, 'Moving focus from shopBtn to trackBtn must not resume playback');
-      await dom.advanceMs(12000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
-
-      await dom.touchTap(prevBtn);
-      await dom.advanceMs(300);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
-      assert.equal(dom.doc.activeElement, prevBtn);
-      assert.equal(dom.activeTimers.size, 0, 'Touch-focused hero control must keep autoplay suspended');
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.focusEl(prevBtn);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.focusEl(nextBtn);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.focusEl(stageToggleBtn);
+      assert.equal(dom.activeTimers.size, 0, 'Keyboard focus on image stage toggle must suspend autoplay');
       await dom.advanceMs(25000);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
 
-      // Moving focus to toggleBtn via keyboard without clicking keeps suspended
-      await dom.focusEl(toggleBtn);
-      assert.equal(dom.doc.activeElement, toggleBtn);
-      assert.equal(dom.activeTimers.size, 0);
-      await dom.advanceMs(15000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
+      // 2. Keyboard Space/Enter on stageToggleBtn pauses explicitly WITHOUT blurring keyboard focus
+      await dom.pressKey(stageToggleBtn, ' ');
+      assert.equal(dom.doc.activeElement, stageToggleBtn, 'Keyboard toggle must never blur focus');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Play slideshow');
 
-      // 3. Leaving hero restores fresh 9,000ms autoplay
+      // Keyboard Enter resumes explicit flag while keyboard focus suspension stays active until leaving hero
+      await dom.pressKey(stageToggleBtn, 'Enter');
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(stageToggleBtn.getAttribute('aria-label'), 'Pause slideshow');
+      assert.equal(dom.activeTimers.size, 0, 'Keyboard focus inside hero keeps autoplay suspended even when resumed via keyboard');
+
+      // Leaving keyboard focus restores fresh 9,000ms autoplay
       await dom.focusEl(outsideBtn);
-      assert.equal(dom.activeTimers.size, 1, 'Leaving hero resumes autoplay when not explicitly paused');
+      assert.equal(dom.activeTimers.size, 1);
+      await dom.advanceMs(9000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
+      await dom.advanceMs(300);
+
+      // 3. When paused while stageToggleBtn already holds keyboard focus, a mouse click resumes immediately without requiring a second click elsewhere or blurring
+      await dom.focusEl(stageToggleBtn);
+      await dom.pressKey(stageToggleBtn, ' ');
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(dom.activeTimers.size, 0);
+
+      await dom.click(stageToggleBtn);
+      assert.equal(dom.doc.activeElement, stageToggleBtn, 'Pointer click must not call blur on focused control');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(dom.activeTimers.size, 1, 'Pointer activation must immediately resume rotation without needing a click outside');
+      await dom.advanceMs(8999);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
+      await dom.advanceMs(1);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+      await dom.advanceMs(300);
+
+      // 4. Touch swipe and vertical scroll with trailing click on stageToggleBtn never toggle explicit pause
+      await dom.swipe(stageToggleBtn, { x: 240, y: 200 }, { x: 100, y: 204 }, { emitTrailingClick: true });
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      await dom.advanceMs(300);
+
+      await dom.swipe(stageToggleBtn, { x: 180, y: 120 }, { x: 175, y: 260 }, { emitTrailingClick: true });
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+
+      // 5. Explicit pause persists across keyboard focus exit and visibility hide/show until intentionally resumed
+      await dom.touchTap(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      await dom.focusEl(shopBtn);
+      await dom.focusEl(outsideBtn);
+      await dom.setTabHidden(true);
+      await dom.setTabHidden(false);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.advanceMs(30000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+    } finally {
+      await dom.cleanup();
+    }
+  });
+
+  it('9. Restores keyboard-focus suspension when switching from pointer focus to keyboard input inside hero without leaving, keeps internal focus suspended, and resumes fresh 9s interval on exit only if unpaused', async () => {
+    const { HeroBanner } = await import('../src/components/HeroBanner');
+
+    const dom = await mountHeroDom(
+      () =>
+        React.createElement('div', null, [
+          React.createElement(HeroBanner, {
+            key: 'hero',
+            onScrollToCatalog: () => {},
+            onOpenTrackOrder: () => {},
+          }),
+          React.createElement('button', { key: 'ext', id: 'outside-btn', type: 'button' }, 'Outside'),
+        ]),
+      { strictMode: true }
+    );
+
+    try {
+      const stageToggleBtn = dom.getById('hero-slide-stage-toggle-btn')!;
+      const prevBtn = dom.getById('hero-slide-prev-btn')!;
+      const nextBtn = dom.getById('hero-slide-next-btn')!;
+      const shopBtn = dom.getById('hero-shop-catalog-btn')!;
+      const trackBtn = dom.getById('hero-track-order-btn')!;
+      const outsideBtn = dom.getById('outside-btn')!;
+      const activeSrc = () => dom.getById('hero-slide-active-image')!.src;
+
+      // 1. Pointer click focuses stageToggleBtn to pause, then another pointer click resumes autoplay immediately while focus stays there
+      await dom.click(stageToggleBtn);
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      assert.equal(dom.activeTimers.size, 0);
+
+      await dom.click(stageToggleBtn);
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(dom.activeTimers.size, 1, 'Pointer activation must resume autoplay immediately while focus stays on stage toggle');
       await dom.advanceMs(8999);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[0].derivativeFilename));
       await dom.advanceMs(1);
       assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename));
-      await dom.advanceMs(300); // settle outgoing transition timer
+      await dom.advanceMs(300);
 
-      // 4. Explicit pause stays paused after moving focus inside hero, leaving hero, hover leave, and visibility return
-      await dom.click(toggleBtn);
-      assert.equal(toggleBtn.getAttribute('aria-pressed'), 'true');
+      // Same immediate resume works for touch tap while focus stays on stageToggleBtn
+      await dom.touchTap(stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      await dom.touchTap(stageToggleBtn);
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(dom.activeTimers.size, 1, 'Touch activation must resume autoplay immediately while focus stays on stage toggle');
+
+      // 2. User switches to keyboard input WITHOUT focus leaving the hero (e.g. Shift / Tab / ArrowRight while focus stays on stageToggleBtn)
+      await dom.advanceMs(4000);
+      await dom.pressKey(stageToggleBtn, 'Shift');
+      assert.equal(dom.doc.activeElement, stageToggleBtn, 'Switching to keyboard input must preserve focus without blurring');
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'false');
+      assert.equal(dom.activeTimers.size, 0, 'Switching to keyboard input inside hero must immediately suspend autoplay');
+      await dom.advanceMs(25000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Autoplay must stay suspended across 25,000ms after keyboard input starts');
+
+      // Also verify ArrowRight transition from pointer-focused stageToggleBtn steps once and suspends without blurring
+      await dom.click(stageToggleBtn); // pause
+      await dom.click(stageToggleBtn); // resume via pointer with focus still on stageToggleBtn
+      assert.equal(dom.activeTimers.size, 1);
+      await dom.pressKey(stageToggleBtn, 'ArrowRight');
+      await dom.advanceMs(300);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+      assert.equal(dom.doc.activeElement, stageToggleBtn, 'ArrowRight must keep focus on stageToggleBtn');
+      assert.equal(dom.activeTimers.size, 0, 'Keyboard ArrowRight from pointer-focused control must suspend autoplay');
+      await dom.advanceMs(25000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+
+      // 3. Moving focus between internal hero controls keeps autoplay suspended
+      await dom.focusEl(prevBtn);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.focusEl(nextBtn);
+      assert.equal(dom.activeTimers.size, 0);
       await dom.focusEl(shopBtn);
-      await dom.hover(section, true);
-      await dom.setTabHidden(true);
-      await dom.setTabHidden(false);
-      await dom.hover(section, false);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.focusEl(trackBtn);
+      assert.equal(dom.activeTimers.size, 0);
+      await dom.advanceMs(15000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename), 'Moving focus across internal controls must keep autoplay suspended');
+
+      // 4. Leaving hero resumes a fresh 9,000ms interval when NOT explicitly paused
       await dom.focusEl(outsideBtn);
-      assert.equal(dom.activeTimers.size, 0, 'Explicit pause must not schedule autoplay when suspensions clear');
-      await dom.advanceMs(30000);
-      assert.ok(activeSrc().includes(GALLERY_ITEMS[1].derivativeFilename), 'Explicit pause must remain paused after all suspensions clear');
+      assert.equal(dom.doc.activeElement, outsideBtn);
+      assert.equal(dom.activeTimers.size, 1, 'Leaving hero must schedule fresh 9,000ms interval when not explicitly paused');
+      await dom.advanceMs(8999);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[2].derivativeFilename));
+      await dom.advanceMs(1);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
+      await dom.advanceMs(300);
+
+      // 5. When explicitly paused, pointer focus -> keyboard input -> internal focus move -> leaving hero does NOT resume autoplay
+      await dom.click(stageToggleBtn); // pause via pointer
+      assert.equal(dom.doc.activeElement, stageToggleBtn);
+      assert.equal(stageToggleBtn.getAttribute('aria-pressed'), 'true');
+      await dom.pressKey(stageToggleBtn, 'Shift');
+      await dom.focusEl(shopBtn);
+      await dom.focusEl(outsideBtn);
+      assert.equal(dom.activeTimers.size, 0, 'Leaving hero while explicitly paused must not schedule autoplay');
+      await dom.advanceMs(25000);
+      assert.ok(activeSrc().includes(GALLERY_ITEMS[3].derivativeFilename));
     } finally {
       await dom.cleanup();
     }

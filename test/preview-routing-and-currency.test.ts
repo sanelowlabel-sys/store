@@ -1374,9 +1374,10 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     assert.ok(html.includes('object-contain'));
     assert.ok(html.includes('width="600"'));
     assert.ok(html.includes('height="894"'));
-    assert.ok(html.includes('id="hero-slide-toggle-btn"'));
+    assert.ok(!html.includes('id="hero-slide-toggle-btn"'), 'Visible pause/play button must be removed on all screen sizes');
+    assert.ok(html.includes('id="hero-slide-stage-toggle-btn"'), 'Image stage must render semantic click/tap-to-toggle button');
     assert.ok(html.includes('aria-label="Pause slideshow"'));
-    assert.ok(!html.includes('>Pause<') && !html.includes('>Play<'), 'Pause/Play control must be icon-only without visible text');
+    assert.ok(!html.includes('>Pause<') && !html.includes('>Play<'), 'Image-stage toggle must have no visible Pause/Play text');
     assert.ok(html.includes('id="hero-slide-prev-btn"'));
     assert.ok(html.includes('id="hero-slide-next-btn"'));
 
