@@ -438,14 +438,14 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
 
         {/* Manual Previous / Next & Discreet Pause / Play Controls */}
         {slideCount > 1 && (
-          <div className="pointer-events-none absolute top-[205px] sm:top-[230px] -translate-y-1/2 inset-x-0 md:top-auto md:bottom-5 md:right-6 md:left-auto md:translate-y-0 z-40 flex items-center justify-between md:justify-end gap-2 px-2 sm:px-4 md:px-0">
+          <div className="pointer-events-none absolute top-[205px] sm:top-[230px] -translate-y-1/2 inset-x-0 md:top-auto md:bottom-5 md:right-6 md:left-auto md:translate-y-0 z-40 flex items-center justify-start md:justify-end gap-2 px-2 sm:px-4 md:px-0">
             <button
               id="hero-slide-toggle-btn"
               type="button"
               onClick={handleToggleAutoplay}
               aria-label={isExplicitlyPaused ? 'Play slideshow' : 'Pause slideshow'}
               aria-pressed={isExplicitlyPaused}
-              className="pointer-events-auto absolute right-2 sm:right-4 top-[156px] sm:top-[194px] md:static min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/65 hover:bg-[#0f172a] text-slate-200 hover:text-white border border-white/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
+              className="pointer-events-auto order-2 md:order-none min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/65 hover:bg-[#0f172a] text-slate-200 hover:text-white border border-white/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
             >
               {isExplicitlyPaused ? (
                 <Play className="w-4 h-4" aria-hidden="true" />
@@ -459,7 +459,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
               type="button"
               onClick={handlePrev}
               aria-label="Previous look"
-              className="pointer-events-auto min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
+              className="pointer-events-auto order-1 md:order-none min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
             >
               <ChevronLeft className="w-5 h-5" aria-hidden="true" />
             </button>
@@ -469,7 +469,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
               type="button"
               onClick={handleNext}
               aria-label="Next look"
-              className="pointer-events-auto min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
+              className="pointer-events-auto order-3 md:order-none ml-auto md:ml-0 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
             >
               <ChevronRight className="w-5 h-5" aria-hidden="true" />
             </button>
