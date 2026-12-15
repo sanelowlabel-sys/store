@@ -784,6 +784,36 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
         toggleBtn.className.includes('min-w-[44px]') && toggleBtn.className.includes('min-h-[44px]'),
         'Toggle button must meet minimum 44px touch target'
       );
+      const prevBtn = dom.getById('hero-slide-prev-btn')!;
+      const nextBtn = dom.getById('hero-slide-next-btn')!;
+      const controlsRow = toggleBtn.parentElement!;
+      assert.ok(
+        controlsRow.className.includes('gap-2') &&
+          controlsRow.className.includes('justify-start') &&
+          controlsRow.className.includes('md:justify-end') &&
+          controlsRow.className.includes('md:bottom-5') &&
+          controlsRow.className.includes('md:right-6'),
+        'Controls row must use >=8px gap (gap-2), left-aligned mobile grouping, and preserved desktop bottom-right placement'
+      );
+      assert.ok(
+        prevBtn.className.includes('order-1') && prevBtn.className.includes('md:order-none'),
+        'Previous arrow stays first on mobile left and restores DOM order on desktop'
+      );
+      assert.ok(
+        toggleBtn.className.includes('order-2') &&
+          toggleBtn.className.includes('md:order-none') &&
+          !toggleBtn.className.includes('absolute') &&
+          !toggleBtn.className.includes('top-[156px]') &&
+          !toggleBtn.className.includes('right-2'),
+        'Pause/Play sits beside left Previous arrow on mobile rather than absolute bottom-right'
+      );
+      assert.ok(
+        nextBtn.className.includes('order-3') &&
+          nextBtn.className.includes('md:order-none') &&
+          nextBtn.className.includes('ml-auto') &&
+          nextBtn.className.includes('md:ml-0'),
+        'Next arrow stays pushed to right on mobile and restores desktop grouping at md+'
+      );
       assert.equal(
         findElements(section, (el) => el.hasAttribute('aria-live')).length,
         0,
