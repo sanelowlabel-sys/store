@@ -1,5 +1,5 @@
 import React, { useCallback, useEffect, useRef, useState } from 'react';
-import { ArrowRight, ChevronLeft, ChevronRight, Pause, Play, Truck } from 'lucide-react';
+import { ArrowRight, ChevronLeft, ChevronRight, Truck } from 'lucide-react';
 import { GALLERY_COPY, GALLERY_ITEMS, type GalleryItem } from '../data/gallery-data';
 import { getGalleryAssetUrl } from '../data/gallery-assets';
 
@@ -12,6 +12,7 @@ export interface HeroBannerProps {
 const AUTOPLAY_INTERVAL_MS = 9000;
 const TRANSITION_DURATION_MS = 260;
 const SWIPE_THRESHOLD_PX = 48;
+const TOUCH_MOVE_SUPPRESS_PX = 12;
 
 function readPrefersReducedMotion(): boolean {
   if (typeof window === 'undefined' || typeof window.matchMedia !== 'function') {
@@ -41,7 +42,6 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   const [isExplicitlyPaused, setIsExplicitlyPaused] = useState<boolean>(
     readPrefersReducedMotion
   );
-  const [isHovered, setIsHovered] = useState<boolean>(false);
   const [isFocusedWithin, setIsFocusedWithin] = useState<boolean>(false);
   const [isTabHidden, setIsTabHidden] = useState<boolean>(readIsDocumentHidden);
   const [activeIndex, setActiveIndex] = useState<number>(0);
@@ -51,6 +51,8 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   const autoplayTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const transitionTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
   const touchStartRef = useRef<{ x: number; y: number } | null>(null);
+  const isPointerInputRef = useRef<boolean>(false);
+  const suppressNextStageClickRef = useRef<boolean>(false);
 
   const safeIndex = slideCount > 0 ? ((activeIndex % slideCount) + slideCount) % slideCount : 0;
   const activeItem = slideCount > 0 ? slides[safeIndex] : null;
@@ -174,7 +176,6 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   const canAutoplay =
     slideCount > 1 &&
     !isExplicitlyPaused &&
-    !isHovered &&
     !isFocusedWithin &&
     !isTabHidden;
 
@@ -202,14 +203,27 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   }, [canAutoplay, safeIndex, autoplayResetCount, stepSlide]);
 
   const handlePrev = useCallback(() => {
+    if (isPointerInputRef.current) {
+      setIsFocusedWithin(false);
+    }
     stepSlide(-1, true);
   }, [stepSlide]);
 
   const handleNext = useCallback(() => {
+    if (isPointerInputRef.current) {
+      setIsFocusedWithin(false);
+    }
     stepSlide(1, true);
   }, [stepSlide]);
 
-  const handleToggleAutoplay = useCallback(() => {
+  const handleStageToggleClick = useCallback(() => {
+    if (suppressNextStageClickRef.current) {
+      suppressNextStageClickRef.current = false;
+      return;
+    }
+    if (isPointerInputRef.current) {
+      setIsFocusedWithin(false);
+    }
     setIsExplicitlyPaused((prev) => !prev);
   }, []);
 
@@ -239,10 +253,26 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
   const handleTouchStart = useCallback((e: React.TouchEvent<HTMLElement>) => {
     if (!e.touches || e.touches.length !== 1) {
       touchStartRef.current = null;
+      suppressNextStageClickRef.current = true;
       return;
     }
     const touch = e.touches[0];
     touchStartRef.current = { x: touch.clientX, y: touch.clientY };
+    suppressNextStageClickRef.current = false;
+  }, []);
+
+  const handleTouchMove = useCallback((e: React.TouchEvent<HTMLElement>) => {
+    const start = touchStartRef.current;
+    if (!start || !e.touches || e.touches.length !== 1) {
+      suppressNextStageClickRef.current = true;
+      return;
+    }
+    const touch = e.touches[0];
+    const dx = Math.abs(touch.clientX - start.x);
+    const dy = Math.abs(touch.clientY - start.y);
+    if (dx >= TOUCH_MOVE_SUPPRESS_PX || dy >= TOUCH_MOVE_SUPPRESS_PX) {
+      suppressNextStageClickRef.current = true;
+    }
   }, []);
 
   const handleTouchEnd = useCallback(
@@ -250,42 +280,48 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
       const start = touchStartRef.current;
       touchStartRef.current = null;
       if (!start || !e.changedTouches || e.changedTouches.length === 0) {
+        isPointerInputRef.current = false;
         return;
       }
       const end = e.changedTouches[0];
       const dx = end.clientX - start.x;
       const dy = end.clientY - start.y;
+      const movedBeyondTap =
+        Math.abs(dx) >= TOUCH_MOVE_SUPPRESS_PX || Math.abs(dy) >= TOUCH_MOVE_SUPPRESS_PX;
+      if (movedBeyondTap) {
+        suppressNextStageClickRef.current = true;
+        isPointerInputRef.current = false;
+      }
       if (Math.abs(dx) < SWIPE_THRESHOLD_PX || Math.abs(dx) <= Math.abs(dy) * 1.25) {
         return;
       }
       if (dx < 0) {
-        handleNext();
+        stepSlide(1, true);
       } else {
-        handlePrev();
+        stepSlide(-1, true);
       }
     },
-    [handleNext, handlePrev]
+    [stepSlide]
   );
 
   const handleTouchCancel = useCallback(() => {
     touchStartRef.current = null;
-  }, []);
-
-  const handleSectionMouseEnter = useCallback(() => {
-    setIsHovered(true);
-  }, []);
-
-  const handleSectionMouseLeave = useCallback(() => {
-    setIsHovered(false);
+    isPointerInputRef.current = false;
+    suppressNextStageClickRef.current = false;
   }, []);
 
   const handleSectionFocus = useCallback(() => {
+    if (isPointerInputRef.current) {
+      setIsFocusedWithin(false);
+      return;
+    }
     setIsFocusedWithin(true);
   }, []);
 
   const handleSectionBlur = useCallback((e: React.FocusEvent<HTMLElement>) => {
     const nextTarget = e.relatedTarget as Node | null;
     if (!nextTarget || !e.currentTarget.contains(nextTarget)) {
+      isPointerInputRef.current = false;
       setIsFocusedWithin(false);
     }
   }, []);
@@ -296,12 +332,41 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
       role="region"
       aria-roledescription="carousel"
       aria-label="Sanelow featured styling slideshow"
+      onKeyDownCapture={(e) => {
+        isPointerInputRef.current = false;
+        if (!e.metaKey && !e.ctrlKey && !e.altKey) {
+          const activeEl = typeof document !== 'undefined' ? document.activeElement : null;
+          if (
+            (activeEl && e.currentTarget.contains(activeEl)) ||
+            e.currentTarget.contains(e.target as Node)
+          ) {
+            setIsFocusedWithin(true);
+          }
+        }
+      }}
       onKeyDown={handleSlideshowKeyDown}
-      onMouseEnter={handleSectionMouseEnter}
-      onMouseLeave={handleSectionMouseLeave}
+      onPointerDownCapture={(e) => {
+        isPointerInputRef.current = true;
+        if (e.pointerType === 'mouse' || e.pointerType === 'pen') {
+          suppressNextStageClickRef.current = false;
+        }
+      }}
+      onPointerCancel={() => {
+        isPointerInputRef.current = false;
+      }}
+      onMouseDownCapture={() => {
+        isPointerInputRef.current = true;
+      }}
+      onTouchStartCapture={() => {
+        isPointerInputRef.current = true;
+      }}
+      onClick={() => {
+        isPointerInputRef.current = false;
+      }}
       onFocus={handleSectionFocus}
       onBlur={handleSectionBlur}
       onTouchStart={handleTouchStart}
+      onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchCancel}
       className="relative w-full overflow-x-clip bg-[#0f172a] touch-pan-y"
@@ -362,6 +427,23 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
                 }
               />
             </div>
+          )}
+
+          {/* Semantic click/tap-to-toggle control covering the model image stage (no visible button chrome or icon) */}
+          {slideCount > 1 && (
+            <button
+              id="hero-slide-stage-toggle-btn"
+              type="button"
+              onClick={handleStageToggleClick}
+              onKeyDown={(e) => {
+                if (e.key === 'Enter' || e.key === ' ') {
+                  suppressNextStageClickRef.current = false;
+                }
+              }}
+              aria-label={isExplicitlyPaused ? 'Play slideshow' : 'Pause slideshow'}
+              aria-pressed={isExplicitlyPaused}
+              className="absolute inset-0 z-[15] w-full h-full bg-transparent border-0 p-0 appearance-none cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-white"
+            />
           )}
 
           {/* Mobile-only bottom-edge transition into lower navy copy band */}
@@ -436,30 +518,15 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
           </div>
         </div>
 
-        {/* Manual Previous / Next & Discreet Pause / Play Controls */}
+        {/* Manual Previous / Next Controls */}
         {slideCount > 1 && (
-          <div className="pointer-events-none absolute top-[205px] sm:top-[230px] -translate-y-1/2 inset-x-0 md:top-auto md:bottom-5 md:right-6 md:left-auto md:translate-y-0 z-40 flex items-center justify-start md:justify-end gap-2 px-2 sm:px-4 md:px-0">
-            <button
-              id="hero-slide-toggle-btn"
-              type="button"
-              onClick={handleToggleAutoplay}
-              aria-label={isExplicitlyPaused ? 'Play slideshow' : 'Pause slideshow'}
-              aria-pressed={isExplicitlyPaused}
-              className="pointer-events-auto order-2 md:order-none min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/65 hover:bg-[#0f172a] text-slate-200 hover:text-white border border-white/20 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
-            >
-              {isExplicitlyPaused ? (
-                <Play className="w-4 h-4" aria-hidden="true" />
-              ) : (
-                <Pause className="w-4 h-4" aria-hidden="true" />
-              )}
-            </button>
-
+          <div className="pointer-events-none absolute top-[205px] sm:top-[230px] -translate-y-1/2 inset-x-0 md:top-auto md:bottom-5 md:right-6 md:left-auto md:translate-y-0 z-40 flex items-center justify-between md:justify-end gap-2 px-2 sm:px-4 md:px-0">
             <button
               id="hero-slide-prev-btn"
               type="button"
               onClick={handlePrev}
               aria-label="Previous look"
-              className="pointer-events-auto order-1 md:order-none min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
+              className="pointer-events-auto min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
             >
               <ChevronLeft className="w-5 h-5" aria-hidden="true" />
             </button>
@@ -469,7 +536,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
               type="button"
               onClick={handleNext}
               aria-label="Next look"
-              className="pointer-events-auto order-3 md:order-none ml-auto md:ml-0 min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
+              className="pointer-events-auto min-w-[44px] min-h-[44px] inline-flex items-center justify-center rounded-xl bg-[#0f172a]/75 hover:bg-[#0f172a] text-white border border-white/25 transition-colors cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-[#DC2626] focus-visible:ring-offset-2 focus-visible:ring-offset-[#0f172a] motion-reduce:transition-none"
             >
               <ChevronRight className="w-5 h-5" aria-hidden="true" />
             </button>
