@@ -1,3 +1,4 @@
+import './helpers/register-webp-loader';
 import test, { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
@@ -5,7 +6,6 @@ import { renderToStaticMarkup } from 'react-dom/server';
 import { Footer } from '../src/components/Footer';
 import { Navbar } from '../src/components/Navbar';
 import { CartDrawer } from '../src/components/CartDrawer';
-import { HeroBanner } from '../src/components/HeroBanner';
 import { FaqModal } from '../src/components/FaqModal';
 import type { Product, ShopifyCart } from '../src/types';
 import {
@@ -1327,114 +1327,95 @@ describe('Preview Routing, Currency & Polling Specifications', () => {
     assert.ok(!cartDrawerSource.includes('Calculated at Shopify checkout'));
   });
 
-  it('38. HeroBanner renders replacement wording with and without a featured product and omits unsupported claims', () => {
-    const featuredProduct: Product = {
-      id: 'gid://shopify/Product/hero-1',
-      shopifyId: 'gid://shopify/Product/hero-1',
-      handle: 'sanelow-archive-tee',
-      title: 'Sanelow Archive Tee',
-      tagline: 'Archive Graphic Tee',
-      category: 'graphic-tees',
-      dropCollection: 'CORE COLLECTION',
-      sku: 'SNL-ARC-01',
-      priceAmount: 68,
-      compareAtPriceAmount: 80,
-      currencyCode: 'USD',
-      priceUSD: 68,
-      compareAtPriceUSD: 80,
-      discountPercent: 15,
-      availableForSale: true,
-      totalVariantsCount: 3,
-      isPreOrder: false,
-      description: 'Graphic tee from the Sanelow collection.',
-      features: [],
-      fabricSpecs: [],
-      sizingDetails: [],
-      sizes: ['S', 'M', 'L'],
-      colors: [{ name: 'Black', hex: '#000000' }],
-      images: ['https://cdn.shopify.com/hero-tee.jpg'],
-      variants: [],
-      options: [],
-      tags: [],
-      reviews: [],
-    };
+  it('38. HeroBanner renders the full-width editorial overlay wording, manual slideshow controls, and omits removed/unsupported claims', async () => {
+    const { HeroBanner } = await import('../src/components/HeroBanner');
 
-    const withProductHtml = renderToStaticMarkup(
+    const html = renderToStaticMarkup(
       React.createElement(HeroBanner, {
-        featuredProduct,
-        currency: 'USD',
-        onQuickView: () => {},
         onScrollToCatalog: () => {},
         onOpenTrackOrder: () => {},
       })
     );
 
-    const withoutProductHtml = renderToStaticMarkup(
-      React.createElement(HeroBanner, {
-        featuredProduct: null,
-        currency: 'USD',
-        onQuickView: () => {},
-        onScrollToCatalog: () => {},
-        onOpenTrackOrder: () => {},
-      })
+    assert.ok(html.includes('Music-inspired style.'));
+    assert.ok(html.includes('Sanelow accessories.'));
+    assert.ok(
+      html.includes(
+        'Explore graphic tops, layers, and accessories from Sanelow. View each product’s available sizes, colours, and details to find your next favourite.'
+      )
     );
+    assert.ok(html.includes('id="hero-shop-catalog-btn"'));
+    assert.ok(html.includes('Explore the collection'));
+    assert.ok(html.includes('id="hero-track-order-btn"'));
+    assert.ok(html.includes('Track An Order'));
+    assert.ok(html.includes('Browse the collection'));
+    assert.ok(html.includes('Delivery options at checkout'));
+    assert.ok(html.includes('View product details'));
+    assert.ok(html.includes('Illustrative styling. Refer to product photos for garment details.'));
+    assert.ok(html.includes('w-full'));
+    assert.ok(html.includes('bg-[#0f172a]'));
+    assert.ok(
+      html.includes(
+        'md:bg-[linear-gradient(90deg,#0f172a_0%,#0f172a_36%,rgba(15,23,42,0.88)_47%,rgba(15,23,42,0.52)_58%,rgba(15,23,42,0.16)_68%,rgba(15,23,42,0)_75%)]'
+      ),
+      'HeroBanner desktop gradient must transition gradually from ~36% to transparent by ~75%'
+    );
+    assert.ok(
+      html.includes('md:hidden absolute inset-x-0 bottom-0 h-16 z-20 bg-gradient-to-t from-[#0f172a]'),
+      'HeroBanner must adapt with a separate bottom-up mobile gradient'
+    );
+    assert.ok(
+      html.includes('[mask-image:linear-gradient(90deg,transparent_0%,black_6%,black_94%,transparent_100%)]'),
+      'HeroBanner portrait must feather vertical edges seamlessly into the studio stage'
+    );
+    assert.ok(!html.includes('bg-[#f8fafc]'));
+    assert.ok(!html.includes('bg-gradient-to-r from-[#0f172a]'));
+    assert.ok(html.includes('touch-pan-y'));
+    assert.ok(html.includes('object-contain'));
+    assert.ok(html.includes('width="600"'));
+    assert.ok(html.includes('height="894"'));
+    assert.ok(html.includes('id="hero-slide-toggle-btn"'));
+    assert.ok(html.includes('aria-label="Pause slideshow"'));
+    assert.ok(!html.includes('>Pause<') && !html.includes('>Play<'), 'Pause/Play control must be icon-only without visible text');
+    assert.ok(html.includes('id="hero-slide-prev-btn"'));
+    assert.ok(html.includes('id="hero-slide-next-btn"'));
 
-    for (const html of [withProductHtml, withoutProductHtml]) {
-      assert.ok(html.includes('SANELOW MUSIC GROUP MERCH'));
-      assert.ok(html.includes('SOUTH AFRICA'));
-      assert.ok(html.includes('Music-inspired style.'));
-      assert.ok(!html.includes('Music-inspired apparel &amp;'));
-      assert.ok(html.includes('<br/>'));
-      assert.ok(html.includes('Sanelow accessories.'));
+    const lower = html.toLowerCase();
+    const disallowedContent = [
+      'sanelow music group merch',
+      'south africa',
+      'sanelow studio editorial',
+      'view gallery',
+      'look 01',
+      '1 / 23',
+      'featured piece',
+      'view options',
+      'in stock',
+      'sold out',
+      'save 15%',
+      '$',
+      'zar',
+      'official sanelow storefront',
+      'heavyweight boxy fits',
+      'exclusive merch drops',
+      'custom-milled',
+      'heavyweight fabrics',
+      'vintage washes',
+      'structural relaxed silhouettes',
+      'verified nationwide and global delivery',
+      'explore the merch drop',
+      'shopify verified checkout',
+      'south africa delivery',
+      'pci-dss level 1 security',
+      'live catalogue syncing',
+      'products update automatically',
+    ];
+    for (const disallowed of disallowedContent) {
       assert.ok(
-        html.includes(
-          'Explore graphic tops, layers, and accessories from Sanelow. View each product’s available sizes, colours, and details to find your next favourite.'
-        )
+        !lower.includes(disallowed),
+        `HeroBanner must not contain removed or disallowed copy: "${disallowed}"`
       );
-      assert.ok(html.includes('id="hero-shop-catalog-btn"'));
-      assert.ok(html.includes('Explore the collection'));
-      assert.ok(html.includes('id="hero-track-order-btn"'));
-      assert.ok(html.includes('Track An Order'));
-      assert.ok(html.includes('Browse the collection'));
-      assert.ok(html.includes('Delivery options at checkout'));
-      assert.ok(html.includes('View product details'));
-
-      const lower = html.toLowerCase();
-      const removedClaims = [
-        'official sanelow storefront',
-        'heavyweight boxy fits',
-        'exclusive merch drops',
-        'custom-milled',
-        'heavyweight fabrics',
-        'vintage washes',
-        'structural relaxed silhouettes',
-        'verified nationwide and global delivery',
-        'explore the merch drop',
-        'shopify verified checkout',
-        'south africa delivery',
-        'pci-dss level 1 security',
-        'live catalogue syncing',
-        'products update automatically',
-      ];
-      for (const claim of removedClaims) {
-        assert.ok(!lower.includes(claim), `HeroBanner must not contain removed claim: "${claim}"`);
-      }
     }
-
-    // Featured-product state preserves item details, pricing, discount, availability, and links
-    assert.ok(withProductHtml.includes('FEATURED PIECE'));
-    assert.ok(withProductHtml.includes('SAVE 15%'));
-    assert.ok(withProductHtml.includes('CORE COLLECTION'));
-    assert.ok(withProductHtml.includes('In Stock'));
-    assert.ok(withProductHtml.includes('Sanelow Archive Tee'));
-    assert.ok(withProductHtml.includes('href="/products/sanelow-archive-tee"'));
-    assert.ok(withProductHtml.includes('$68.00') && withProductHtml.includes('USD'));
-    assert.ok(withProductHtml.includes('View Options'));
-
-    // No-featured-product fallback renders updated neutral copy
-    assert.ok(withoutProductHtml.includes('Sanelow Merch Storefront'));
-    assert.ok(withoutProductHtml.includes('Explore the catalogue for available apparel and accessories.'));
-    assert.ok(withoutProductHtml.includes('Browse Catalogue'));
   });
 
   it('39. FaqModal renders replacement neutral copy using STORE_CONTACT_EMAIL and removes unverified claims', async () => {

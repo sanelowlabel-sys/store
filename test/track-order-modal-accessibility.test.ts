@@ -1,9 +1,9 @@
+import './helpers/register-webp-loader';
 import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import React from 'react';
 import { TrackOrderModal } from '../src/components/TrackOrderModal';
 import { ProductModal } from '../src/components/ProductModal';
-import { HeroBanner } from '../src/components/HeroBanner';
 import type { Product } from '../src/types';
 
 class MockNode {
@@ -544,8 +544,8 @@ async function mountTrackOrderDom(
     findElements(doc.body, (el) => el.getAttribute('aria-label') === label)[0] || null;
 
   const click = async (el: MockElement) => {
-    el.focus();
     await React.act(async () => {
+      el.focus();
       el.dispatchEvent({ type: 'click', bubbles: true, cancelable: true });
     });
   };
@@ -668,6 +668,8 @@ function makeTestProduct(): Product {
 
 describe('TrackOrderModal keyboard & overlay accessibility regressions (StrictMode, MockDocument)', () => {
   it('1. Escape closes TrackOrderModal from HeroBanner opener, restores focus, cleans up scroll/inert/aria-hidden, and respects IME/defaultPrevented', async () => {
+    const { HeroBanner } = await import('../src/components/HeroBanner');
+
     function HeroTrackHost() {
       const [isOpen, setIsOpen] = React.useState(false);
 
@@ -675,8 +677,6 @@ describe('TrackOrderModal keyboard & overlay accessibility regressions (StrictMo
         React.Fragment,
         null,
         React.createElement(HeroBanner, {
-          featuredProduct: null,
-          onQuickView: () => {},
           onScrollToCatalog: () => {},
           onOpenTrackOrder: () => setIsOpen(true),
         }),
