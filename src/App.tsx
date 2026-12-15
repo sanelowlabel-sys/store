@@ -747,8 +747,6 @@ export default function App() {
       });
   }, [products, currentCategory, searchQuery, onlyDrop26, onlyUnderThreshold, onlyInStock, sortOption, currency]);
 
-  const featuredProduct = products.length > 0 ? products[0] : null;
-
   const scrollToCatalog = () => {
     if (route.view !== 'home') {
       navigateTo('/');
@@ -971,9 +969,6 @@ export default function App() {
         <>
           {/* Hero Banner */}
           <HeroBanner
-            featuredProduct={featuredProduct}
-            currency={currency}
-            onQuickView={(p) => navigateTo(`/products/${p.handle}`)}
             onScrollToCatalog={scrollToCatalog}
             onOpenTrackOrder={() => setIsTrackOrderOpen(true)}
           />
