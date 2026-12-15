@@ -903,7 +903,7 @@ export default async function handler(
       res.end(
         JSON.stringify({
           error: 'INVALID_STORE_DOMAIN',
-          message: `Configuration error: SHOPIFY_STORE_DOMAIN must equal "${REQUIRED_STORE_DOMAIN}" exactly. Received "${rawDomain}".`,
+          message: 'Store domain configuration is invalid.',
         })
       );
       return;
@@ -1021,9 +1021,9 @@ export default async function handler(
     } finally {
       clearTimeout(timeoutId);
     }
-  } catch (fatalError: any) {
+  } catch {
     // Catch-all to prevent unhandled runtime exception crashing the serverless container
-    console.error('[Shopify Proxy Fatal Handler Error]:', fatalError);
+    console.error('[Shopify Proxy]: INTERNAL_SERVER_ERROR');
     if (!res.headersSent) {
       res.statusCode = 500;
       res.setHeader('Content-Type', 'application/json');
@@ -1031,7 +1031,7 @@ export default async function handler(
       res.end(
         JSON.stringify({
           error: 'INTERNAL_SERVER_ERROR',
-          message: fatalError?.message || 'An unexpected server error occurred in the Shopify proxy.',
+          message: 'An unexpected server error occurred in the Shopify proxy.',
         })
       );
     }
