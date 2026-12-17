@@ -725,6 +725,114 @@ export function validateOperationVariables(
   }
 }
 
+const ALLOWED_GRAPHQL_ERROR_CODES = new Set([
+  'THROTTLED',
+  'ACCESS_DENIED',
+  'SHOP_INACTIVE',
+  'INTERNAL_SERVER_ERROR',
+]);
+
+const GENERIC_GRAPHQL_ERROR_MESSAGE = 'Storefront request returned an error.';
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+interface SanitizedGraphQLError {
+  message: string;
+  extensions?: {
+    code: string;
+  };
+}
+
+type ProcessedUpstreamResponse =
+  | {
+      valid: true;
+      body: string;
+    }
+  | {
+      valid: false;
+    };
+
+export function processUpstreamGraphQLResponse(
+  responseBody: string
+): ProcessedUpstreamResponse {
+  if (!responseBody || !responseBody.trim()) {
+    return { valid: false };
+  }
+
+  let parsed: unknown;
+  try {
+    parsed = JSON.parse(responseBody);
+  } catch {
+    return { valid: false };
+  }
+
+  if (!isPlainObject(parsed)) {
+    return { valid: false };
+  }
+
+  const hasData = Object.prototype.hasOwnProperty.call(parsed, 'data');
+  const hasErrors = Object.prototype.hasOwnProperty.call(parsed, 'errors');
+
+  if (!hasData && !hasErrors) {
+    return { valid: false };
+  }
+
+  if (hasData) {
+    const data = parsed.data;
+    if (data !== null && !isPlainObject(data)) {
+      return { valid: false };
+    }
+  }
+
+  if (hasErrors) {
+    const errors = parsed.errors;
+    if (!Array.isArray(errors) || errors.length === 0) {
+      return { valid: false };
+    }
+
+    const sanitizedErrors: SanitizedGraphQLError[] = [];
+    for (const entry of errors) {
+      if (!isPlainObject(entry) || typeof entry.message !== 'string') {
+        return { valid: false };
+      }
+
+      const sanitizedEntry: SanitizedGraphQLError = {
+        message: GENERIC_GRAPHQL_ERROR_MESSAGE,
+      };
+
+      if (isPlainObject(entry.extensions) && typeof entry.extensions.code === 'string') {
+        if (ALLOWED_GRAPHQL_ERROR_CODES.has(entry.extensions.code)) {
+          sanitizedEntry.extensions = { code: entry.extensions.code };
+        }
+      }
+
+      sanitizedErrors.push(sanitizedEntry);
+    }
+
+    const sanitizedEnvelope: Record<string, unknown> = {};
+    if (hasData) {
+      sanitizedEnvelope.data = parsed.data;
+    }
+    sanitizedEnvelope.errors = sanitizedErrors;
+
+    return {
+      valid: true,
+      body: JSON.stringify(sanitizedEnvelope),
+    };
+  }
+
+  if (parsed.data !== null && Object.keys(parsed.data as Record<string, unknown>).length === 0) {
+    return { valid: false };
+  }
+
+  return {
+    valid: true,
+    body: responseBody,
+  };
+}
+
 /**
  * Self-contained Serverless handler for Shopify Storefront API proxying.
  * Designed to have zero relative file dependencies so that Vercel serverless packaging
@@ -1000,11 +1108,25 @@ export default async function handler(
 
       // Keep timeout active while reading response body
       const responseBody = await upstreamResponse.text();
+      const processed = processUpstreamGraphQLResponse(responseBody);
+
+      if (!processed.valid) {
+        res.statusCode = 502;
+        res.setHeader('Content-Type', 'application/json');
+        res.setHeader('Cache-Control', 'no-store');
+        res.end(
+          JSON.stringify({
+            error: 'INVALID_UPSTREAM_RESPONSE',
+            message: 'Received an invalid response from Shopify Storefront API.',
+          })
+        );
+        return;
+      }
 
       res.statusCode = upstreamResponse.status;
       res.setHeader('Content-Type', 'application/json');
       res.setHeader('Cache-Control', 'no-store');
-      res.end(responseBody);
+      res.end(processed.body);
     } catch (fetchError: any) {
       res.statusCode = 502;
       res.setHeader('Content-Type', 'application/json');
