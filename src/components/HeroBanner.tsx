@@ -369,7 +369,7 @@ export const HeroBanner: React.FC<HeroBannerProps> = ({
       onTouchMove={handleTouchMove}
       onTouchEnd={handleTouchEnd}
       onTouchCancel={handleTouchCancel}
-      className="relative w-full overflow-x-clip bg-[#0f172a] touch-pan-y"
+      className="relative isolate z-0 w-full overflow-x-clip bg-[#0f172a] touch-pan-y"
     >
       <div className="relative w-full md:h-[560px] lg:h-[620px] xl:h-[650px] flex flex-col md:block">
         {/* Seamless Full-Stage Portrait Composition (wide stage on desktop for gradual reveal before model; full-width upper stage on mobile) */}
