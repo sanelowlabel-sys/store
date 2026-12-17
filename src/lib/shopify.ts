@@ -807,41 +807,207 @@ export async function getShopifyCart(cartId: string): Promise<ShopifyCart | null
   return null;
 }
 
-// Get or Create Cart with local storage persistence and invalid-cart recovery
+function isPlainObjectRecord(value: unknown): value is Record<string, unknown> {
+  return typeof value === 'object' && value !== null && !Array.isArray(value);
+}
+
+function hasTopLevelCartErrors(res: { errors?: unknown }): boolean {
+  return res.errors !== undefined;
+}
+
+function isUsableRawCartLine(node: unknown): node is Record<string, unknown> {
+  if (!isPlainObjectRecord(node)) {
+    return false;
+  }
+  if (typeof node.id !== 'string' || node.id.trim().length === 0) {
+    return false;
+  }
+  if (
+    typeof node.quantity !== 'number' ||
+    !Number.isFinite(node.quantity) ||
+    node.quantity < 0
+  ) {
+    return false;
+  }
+  if (!isPlainObjectRecord(node.merchandise)) {
+    return false;
+  }
+  if (typeof node.merchandise.id !== 'string' || node.merchandise.id.trim().length === 0) {
+    return false;
+  }
+  if (!isPlainObjectRecord(node.merchandise.product)) {
+    return false;
+  }
+  if (
+    node.merchandise.selectedOptions !== undefined &&
+    !Array.isArray(node.merchandise.selectedOptions)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function isUsableRawCart(rawCart: unknown): rawCart is Record<string, unknown> {
+  if (!isPlainObjectRecord(rawCart)) {
+    return false;
+  }
+  if (typeof rawCart.id !== 'string' || rawCart.id.trim().length === 0) {
+    return false;
+  }
+  if (!isPlainObjectRecord(rawCart.lines) || !Array.isArray(rawCart.lines.edges)) {
+    return false;
+  }
+  for (const edge of rawCart.lines.edges) {
+    if (!isPlainObjectRecord(edge) || !isUsableRawCartLine(edge.node)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+function readSavedCartIdFromStorage():
+  | { ok: true; cartId: string | null }
+  | { ok: false } {
+  try {
+    if (
+      typeof localStorage === 'undefined' ||
+      localStorage === null ||
+      typeof localStorage.getItem !== 'function'
+    ) {
+      return { ok: false };
+    }
+    const raw = localStorage.getItem(CART_STORAGE_KEY);
+    if (raw === null || raw === undefined) {
+      return { ok: true, cartId: null };
+    }
+    if (typeof raw !== 'string') {
+      return { ok: false };
+    }
+    const trimmed = raw.trim();
+    return { ok: true, cartId: trimmed.length > 0 ? trimmed : null };
+  } catch {
+    return { ok: false };
+  }
+}
+
+function removeSavedCartIdFromStorage(): boolean {
+  try {
+    if (
+      typeof localStorage === 'undefined' ||
+      localStorage === null ||
+      typeof localStorage.removeItem !== 'function'
+    ) {
+      return false;
+    }
+    localStorage.removeItem(CART_STORAGE_KEY);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function writeSavedCartIdToStorage(cartId: string): boolean {
+  try {
+    if (
+      typeof localStorage === 'undefined' ||
+      localStorage === null ||
+      typeof localStorage.setItem !== 'function'
+    ) {
+      return false;
+    }
+    localStorage.setItem(CART_STORAGE_KEY, cartId);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+// Get or Create Cart with local storage persistence and confirmed-expiry-only recovery
 export async function getOrCreateShopifyCart(): Promise<ShopifyCart | null> {
-  const existingCartId = localStorage.getItem(CART_STORAGE_KEY);
+  const saved = readSavedCartIdFromStorage();
+  if (!saved.ok) {
+    return null;
+  }
+
+  const existingCartId = saved.cartId;
 
   if (existingCartId) {
-    const res = await shopifyFetch<{ cart: any }>({
-      operation: 'GetCart',
-      variables: { cartId: existingCartId },
-    });
+    let res: { data?: any; errors?: any[]; configured: boolean; message?: string };
+    try {
+      res = await shopifyFetch<{ cart: any }>({
+        operation: 'GetCart',
+        variables: { cartId: existingCartId },
+      });
+    } catch {
+      return null;
+    }
 
-    if (res.data?.cart) {
+    if (
+      !res ||
+      res.configured !== true ||
+      hasTopLevelCartErrors(res) ||
+      !isPlainObjectRecord(res.data) ||
+      !Object.prototype.hasOwnProperty.call(res.data, 'cart')
+    ) {
+      // Transient, configuration, GraphQL, or malformed response: keep saved cart ID and do not create a replacement
+      return null;
+    }
+
+    if (res.data.cart !== null) {
+      if (!isUsableRawCart(res.data.cart)) {
+        return null;
+      }
       return transformCart(res.data.cart);
-    } else {
-      // Invalid or expired cart ID; purge and create fresh one
-      localStorage.removeItem(CART_STORAGE_KEY);
+    }
+
+    // Confirmed expiry on Shopify side: successful, error-free GetCart with explicit data.cart: null
+    if (!removeSavedCartIdFromStorage()) {
+      return null;
     }
   }
 
   // Create new cart using server-owned CartCreate operation
-  const createRes = await shopifyFetch<{ cartCreate: { cart: any; userErrors: any[] } }>({
-    operation: 'CartCreate',
-    variables: {
-      input: {
-        buyerIdentity: { countryCode: 'ZA' },
+  let createRes: { data?: any; errors?: any[]; configured: boolean; message?: string };
+  try {
+    createRes = await shopifyFetch<{ cartCreate: { cart: any; userErrors: any[] } }>({
+      operation: 'CartCreate',
+      variables: {
+        input: {
+          buyerIdentity: { countryCode: 'ZA' },
+        },
       },
-    },
-  });
-
-  if (createRes.data?.cartCreate?.cart) {
-    const newCart = transformCart(createRes.data.cartCreate.cart);
-    localStorage.setItem(CART_STORAGE_KEY, newCart.id);
-    return newCart;
+    });
+  } catch {
+    return null;
   }
 
-  return null;
+  if (
+    !createRes ||
+    createRes.configured !== true ||
+    hasTopLevelCartErrors(createRes) ||
+    !isPlainObjectRecord(createRes.data) ||
+    !isPlainObjectRecord(createRes.data.cartCreate)
+  ) {
+    return null;
+  }
+
+  const cartCreate = createRes.data.cartCreate;
+  if (
+    cartCreate.userErrors !== undefined &&
+    (!Array.isArray(cartCreate.userErrors) || cartCreate.userErrors.length > 0)
+  ) {
+    return null;
+  }
+
+  if (!isUsableRawCart(cartCreate.cart)) {
+    return null;
+  }
+
+  const newCart = transformCart(cartCreate.cart);
+  if (!writeSavedCartIdToStorage(newCart.id)) {
+    return null;
+  }
+  return newCart;
 }
 
 // Add lines to Shopify cart
