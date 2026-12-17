@@ -1282,6 +1282,10 @@ export default function App() {
         onClose={() => setIsCartOpen(false)}
         cart={shopifyCart}
         isLoading={isCartLoading}
+        cartLoadStatus={cartState.cartLoadStatus}
+        cartLoadError={cartState.cartLoadError}
+        onRetryLoadCart={loadCart}
+        
         cartMutationEpoch={cartState.mutationEpoch}
         lastRefreshCommitToken={cartState.lastRefreshCommitToken}
         getIsMutationPending={() => cartCoordinatorRef.current?.isMutationPending() ?? false}
