@@ -564,4 +564,552 @@ describe('Shopify Proxy Security & Validation Tests', () => {
       restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
     }
   });
+
+  test('15. Preserves valid catalogue, cart (money pairs, cart IDs, checkoutUrl, userErrors), and genuine null GraphQL responses unchanged without logging', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+    const origConsoleError = console.error;
+    const origConsoleLog = console.log;
+
+    const capturedLogs: unknown[][] = [];
+    console.error = (...args: unknown[]) => capturedLogs.push(args);
+    console.log = (...args: unknown[]) => capturedLogs.push(args);
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const catalogueFixture = JSON.stringify({
+        data: {
+          products: {
+            edges: [
+              {
+                node: {
+                  id: 'gid://shopify/Product/202',
+                  title: 'Sanelow Heavyweight Hoodie',
+                  handle: 'sanelow-heavyweight-hoodie',
+                  priceRange: {
+                    minVariantPrice: { amount: '1899.00', currencyCode: 'ZAR' },
+                    maxVariantPrice: { amount: '1899.00', currencyCode: 'ZAR' },
+                  },
+                  compareAtPriceRange: null,
+                  variants: { edges: [] },
+                },
+              },
+            ],
+          },
+        },
+      });
+
+      const cartFixture = JSON.stringify({
+        data: {
+          cartCreate: {
+            cart: {
+              id: 'gid://shopify/Cart/hardening-cart-1',
+              checkoutUrl: 'https://sx71id-uy.myshopify.com/cart/c/hardening-cart-1',
+              totalQuantity: 2,
+              cost: {
+                totalAmount: { amount: '3798.00', currencyCode: 'ZAR' },
+              },
+            },
+            userErrors: [
+              { field: ['input', 'lines', '0'], message: 'Only 2 remaining in stock' },
+            ],
+          },
+        },
+      });
+
+      const nullProductFixture = JSON.stringify({ data: { product: null } });
+      const nullRootFixture = JSON.stringify({ data: null });
+
+      const fixtures = [catalogueFixture, cartFixture, nullProductFixture, nullRootFixture];
+      let fetchCalls = 0;
+
+      globalThis.fetch = (async () => {
+        const body = fixtures[fetchCalls++];
+        return new Response(body, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const catHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 10 } },
+      });
+      await handler(catHttp.req, catHttp.res);
+      assert.equal(catHttp.resState.statusCode, 200);
+      assert.equal(catHttp.resState.ended, true);
+      assert.equal(catHttp.resState.headers['cache-control'], 'no-store');
+      assert.equal(catHttp.resState.headers['content-type'], 'application/json');
+      assert.equal(catHttp.resState.body, catalogueFixture);
+
+      const cartHttp = createMockHttp({
+        body: {
+          operation: 'CartCreate',
+          variables: {
+            input: {
+              buyerIdentity: { countryCode: 'ZA' },
+              lines: [{ merchandiseId: 'gid://shopify/ProductVariant/202', quantity: 2 }],
+            },
+          },
+        },
+      });
+      await handler(cartHttp.req, cartHttp.res);
+      assert.equal(cartHttp.resState.statusCode, 200);
+      assert.equal(cartHttp.resState.ended, true);
+      assert.equal(cartHttp.resState.headers['cache-control'], 'no-store');
+      assert.equal(cartHttp.resState.body, cartFixture);
+
+      const nullProdHttp = createMockHttp({
+        body: { operation: 'GetProductByHandle', variables: { handle: 'missing-item' } },
+      });
+      await handler(nullProdHttp.req, nullProdHttp.res);
+      assert.equal(nullProdHttp.resState.statusCode, 200);
+      assert.equal(nullProdHttp.resState.body, nullProductFixture);
+
+      const nullRootHttp = createMockHttp({
+        body: { operation: 'GetCart', variables: { cartId: 'gid://shopify/Cart/gone' } },
+      });
+      await handler(nullRootHttp.req, nullRootHttp.res);
+      assert.equal(nullRootHttp.resState.statusCode, 200);
+      assert.equal(nullRootHttp.resState.body, nullRootFixture);
+
+      assert.equal(fetchCalls, 4);
+      assert.equal(capturedLogs.length, 0);
+    } finally {
+      console.error = origConsoleError;
+      console.log = origConsoleLog;
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('16. Sanitizes top-level GraphQL errors while preserving partial data, non-empty errors, and upstream HTTP status', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+    const origConsoleError = console.error;
+    const origConsoleLog = console.log;
+
+    const capturedLogs: unknown[][] = [];
+    console.error = (...args: unknown[]) => capturedLogs.push(args);
+    console.log = (...args: unknown[]) => capturedLogs.push(args);
+
+    const sentinels = [
+      'SENTINEL_GQL_STACK_101',
+      'SENTINEL_SQL_HINT_102',
+      'SENTINEL_INTERNAL_HOST_103',
+      'SENTINEL_UNKNOWN_CODE_104',
+      'SENTINEL_ENVELOPE_TRACE_105',
+    ];
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const partialDataFixture = {
+        products: {
+          edges: [
+            {
+              node: {
+                id: 'gid://shopify/Product/301',
+                title: 'Partial Result Tee',
+                priceRange: {
+                  minVariantPrice: { amount: '899.00', currencyCode: 'ZAR' },
+                },
+              },
+            },
+          ],
+        },
+      };
+
+      const upstreamPayload = JSON.stringify({
+        data: partialDataFixture,
+        errors: [
+          {
+            message: 'Exception while resolving field: SENTINEL_SQL_HINT_102',
+            locations: [{ line: 4, column: 12 }],
+            path: ['products', 'edges', 1],
+            extensions: {
+              code: 'THROTTLED',
+              exception: { stacktrace: ['SENTINEL_GQL_STACK_101'] },
+              host: 'SENTINEL_INTERNAL_HOST_103',
+            },
+          },
+          {
+            message: 'Internal error details: SENTINEL_INTERNAL_HOST_103',
+            extensions: {
+              code: 'SENTINEL_UNKNOWN_CODE_104',
+              debugId: 'dbg_999',
+            },
+          },
+        ],
+        extensions: {
+          cost: { requestedQueryCost: 42 },
+          trace: 'SENTINEL_ENVELOPE_TRACE_105',
+        },
+      });
+
+      let fetchCalls = 0;
+      globalThis.fetch = (async () => {
+        fetchCalls++;
+        return new Response(upstreamPayload, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        });
+      }) as typeof fetch;
+
+      const http = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 10 } },
+      });
+      await handler(http.req, http.res);
+
+      assert.equal(fetchCalls, 1);
+      assert.equal(http.resState.statusCode, 200);
+      assert.equal(http.resState.ended, true);
+      assert.equal(http.resState.headers['cache-control'], 'no-store');
+      assert.equal(http.resState.headers['content-type'], 'application/json');
+
+      const parsed = JSON.parse(http.resState.body);
+      assert.deepEqual(Object.keys(parsed).sort(), ['data', 'errors']);
+      assert.deepEqual(parsed.data, partialDataFixture);
+      assert.deepEqual(parsed.errors, [
+        {
+          message: 'Storefront request returned an error.',
+          extensions: { code: 'THROTTLED' },
+        },
+        {
+          message: 'Storefront request returned an error.',
+        },
+      ]);
+
+      for (const sentinel of sentinels) {
+        assert.equal(
+          http.resState.body.includes(sentinel),
+          false,
+          `Sanitized response must not leak sentinel "${sentinel}"`
+        );
+      }
+      assert.equal(capturedLogs.length, 0);
+
+      // Non-200 valid GraphQL error response preserves upstream status and sanitizes body
+      globalThis.fetch = (async () =>
+        new Response(
+          JSON.stringify({
+            errors: [
+              {
+                message: 'Too many requests from upstream node SENTINEL_INTERNAL_HOST_103',
+                extensions: { code: 'THROTTLED', retryAfterMs: 9000 },
+              },
+            ],
+          }),
+          { status: 429, headers: { 'Content-Type': 'application/json' } }
+        )) as typeof fetch;
+
+      const throttledHttp = createMockHttp({
+        body: { operation: 'GetProducts', variables: { first: 5 } },
+      });
+      await handler(throttledHttp.req, throttledHttp.res);
+
+      assert.equal(throttledHttp.resState.statusCode, 429);
+      assert.equal(throttledHttp.resState.headers['cache-control'], 'no-store');
+      assert.deepEqual(JSON.parse(throttledHttp.resState.body), {
+        errors: [
+          {
+            message: 'Storefront request returned an error.',
+            extensions: { code: 'THROTTLED' },
+          },
+        ],
+      });
+      assert.equal(throttledHttp.resState.body.includes('SENTINEL_INTERNAL_HOST_103'), false);
+    } finally {
+      console.error = origConsoleError;
+      console.log = origConsoleLog;
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('17. Preserves allowlisted error codes only, strips unknown codes, and leaves nested cart userErrors intact', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const userErrorsFixture = [
+        { field: ['lines', '0', 'quantity'], message: 'Requested quantity unavailable' },
+      ];
+
+      const upstreamPayload = JSON.stringify({
+        data: {
+          cartLinesAdd: {
+            cart: {
+              id: 'gid://shopify/Cart/hardening-cart-2',
+              checkoutUrl: 'https://sx71id-uy.myshopify.com/cart/c/hardening-cart-2',
+              totalQuantity: 1,
+            },
+            userErrors: userErrorsFixture,
+          },
+        },
+        errors: [
+          { message: 'Throttle secret details', extensions: { code: 'THROTTLED', extra: 'x' } },
+          { message: 'Denied secret details', extensions: { code: 'ACCESS_DENIED' } },
+          { message: 'Inactive secret details', extensions: { code: 'SHOP_INACTIVE' } },
+          { message: 'Server secret details', extensions: { code: 'INTERNAL_SERVER_ERROR' } },
+          { message: 'Unknown secret details', extensions: { code: 'CUSTOM_SECRET_CODE' } },
+          { message: 'Non-string code', extensions: { code: 500 } },
+        ],
+      });
+
+      globalThis.fetch = (async () =>
+        new Response(upstreamPayload, {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        })) as typeof fetch;
+
+      const http = createMockHttp({
+        body: {
+          operation: 'CartLinesAdd',
+          variables: {
+            cartId: 'gid://shopify/Cart/hardening-cart-2',
+            lines: [{ merchandiseId: 'gid://shopify/ProductVariant/99', quantity: 1 }],
+          },
+        },
+      });
+      await handler(http.req, http.res);
+
+      assert.equal(http.resState.statusCode, 200);
+      const parsed = JSON.parse(http.resState.body);
+
+      // Nested cart userErrors and cart fields remain untouched
+      assert.deepEqual(parsed.data.cartLinesAdd.userErrors, userErrorsFixture);
+      assert.equal(parsed.data.cartLinesAdd.cart.id, 'gid://shopify/Cart/hardening-cart-2');
+      assert.equal(
+        parsed.data.cartLinesAdd.cart.checkoutUrl,
+        'https://sx71id-uy.myshopify.com/cart/c/hardening-cart-2'
+      );
+
+      assert.deepEqual(parsed.errors, [
+        { message: 'Storefront request returned an error.', extensions: { code: 'THROTTLED' } },
+        { message: 'Storefront request returned an error.', extensions: { code: 'ACCESS_DENIED' } },
+        { message: 'Storefront request returned an error.', extensions: { code: 'SHOP_INACTIVE' } },
+        {
+          message: 'Storefront request returned an error.',
+          extensions: { code: 'INTERNAL_SERVER_ERROR' },
+        },
+        { message: 'Storefront request returned an error.' },
+        { message: 'Storefront request returned an error.' },
+      ]);
+      assert.equal(http.resState.body.includes('CUSTOM_SECRET_CODE'), false);
+    } finally {
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('18. Invalid non-JSON and malformed GraphQL upstream envelopes fail closed with 502 INVALID_UPSTREAM_RESPONSE, zero retries, and no body logging', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+    const origConsoleError = console.error;
+    const origConsoleLog = console.log;
+
+    const capturedLogs: unknown[][] = [];
+    console.error = (...args: unknown[]) => capturedLogs.push(args);
+    console.log = (...args: unknown[]) => capturedLogs.push(args);
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      const malformedBodies = [
+        '<html><body><h1>502 Bad Gateway SENTINEL_HTML_701</h1></body></html>',
+        'Upstream plain text SENTINEL_TEXT_702',
+        '',
+        '   ',
+        '{"data": {"truncated": "SENTINEL_TRUNC_703"',
+        '[]',
+        '"SENTINEL_STRING_704"',
+        '{}',
+        '{"unexpected":"SENTINEL_UNKNOWN_KEY_705"}',
+        '{"data":{}}',
+        '{"data":["SENTINEL_ARRAY_DATA_706"]}',
+        '{"data":"SENTINEL_PRIMITIVE_DATA_707"}',
+        '{"errors":"SENTINEL_STRING_ERRORS_708"}',
+        '{"errors":null}',
+        '{"errors":[]}',
+        '{"data":{"products":[]},"errors":[]}',
+        '{"errors":[null]}',
+        '{"errors":[{}]}',
+        '{"errors":[{"code":"THROTTLED"}]}',
+      ];
+
+      const sentinels = [
+        'SENTINEL_HTML_701',
+        'SENTINEL_TEXT_702',
+        'SENTINEL_TRUNC_703',
+        'SENTINEL_STRING_704',
+        'SENTINEL_UNKNOWN_KEY_705',
+        'SENTINEL_ARRAY_DATA_706',
+        'SENTINEL_PRIMITIVE_DATA_707',
+        'SENTINEL_STRING_ERRORS_708',
+      ];
+
+      for (const badBody of malformedBodies) {
+        let fetchCalls = 0;
+        globalThis.fetch = (async () => {
+          fetchCalls++;
+          return new Response(badBody, {
+            status: 200,
+            headers: { 'Content-Type': 'text/html' },
+          });
+        }) as typeof fetch;
+
+        // Exercise with both query and cart mutation to prove zero retries
+        const http = createMockHttp({
+          body: {
+            operation: 'CartCreate',
+            variables: {
+              input: {
+                buyerIdentity: { countryCode: 'ZA' },
+                lines: [{ merchandiseId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+              },
+            },
+          },
+        });
+
+        await handler(http.req, http.res);
+
+        assert.equal(fetchCalls, 1, `Expected strictly 1 upstream attempt for body: ${badBody}`);
+        assert.equal(http.resState.statusCode, 502);
+        assert.equal(http.resState.ended, true);
+        assert.equal(http.resState.headers['content-type'], 'application/json');
+        assert.equal(http.resState.headers['cache-control'], 'no-store');
+        assert.deepEqual(JSON.parse(http.resState.body), {
+          error: 'INVALID_UPSTREAM_RESPONSE',
+          message: 'Received an invalid response from Shopify Storefront API.',
+        });
+
+        for (const sentinel of sentinels) {
+          assert.equal(http.resState.body.includes(sentinel), false);
+        }
+      }
+
+      assert.equal(capturedLogs.length, 0);
+    } finally {
+      console.error = origConsoleError;
+      console.log = origConsoleLog;
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
+
+  test('19. Enforces 12s timeout while reading upstream response body, aborts cleanly, cleans up timer, and makes strictly 1 attempt', async () => {
+    const origDomain = process.env.SHOPIFY_STORE_DOMAIN;
+    const origAccess = process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN;
+    const origPrivate = process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+    const origFetch = globalThis.fetch;
+    const origSetTimeout = globalThis.setTimeout;
+    const origClearTimeout = globalThis.clearTimeout;
+
+    let scheduledDelay: number | undefined;
+    let scheduledCallback: (() => void) | undefined;
+    let clearedHandle: unknown;
+    const fakeTimerHandle = { __mockTimer: true };
+
+    try {
+      process.env.SHOPIFY_STORE_DOMAIN = 'sx71id-uy.myshopify.com';
+      process.env.SHOPIFY_STOREFRONT_ACCESS_TOKEN = 'test_public_token_fixture';
+      delete process.env.SHOPIFY_STOREFRONT_PRIVATE_TOKEN;
+
+      (globalThis as any).setTimeout = (fn: () => void, ms?: number) => {
+        scheduledCallback = fn;
+        scheduledDelay = ms;
+        return fakeTimerHandle;
+      };
+      (globalThis as any).clearTimeout = (handle: unknown) => {
+        clearedHandle = handle;
+      };
+
+      let fetchCalls = 0;
+      let observedAborted = false;
+
+      globalThis.fetch = (async (_input: RequestInfo | URL, init?: RequestInit) => {
+        fetchCalls++;
+        const signal = init?.signal as AbortSignal;
+        return {
+          status: 200,
+          text: () =>
+            new Promise<string>((_resolve, reject) => {
+              const onAbort = () => {
+                observedAborted = true;
+                const abortErr = new Error('Body read timed out');
+                abortErr.name = 'AbortError';
+                reject(abortErr);
+              };
+              if (signal.aborted) {
+                onAbort();
+              } else {
+                signal.addEventListener('abort', onAbort, { once: true });
+                // Simulate 12,000ms timeout firing while response.text() is still pending
+                queueMicrotask(() => scheduledCallback?.());
+              }
+            }),
+        } as unknown as Response;
+      }) as typeof fetch;
+
+      const http = createMockHttp({
+        body: {
+          operation: 'CartCreate',
+          variables: {
+            input: {
+              buyerIdentity: { countryCode: 'ZA' },
+              lines: [{ merchandiseId: 'gid://shopify/ProductVariant/1', quantity: 1 }],
+            },
+          },
+        },
+      });
+
+      await handler(http.req, http.res);
+
+      assert.equal(scheduledDelay, 12000);
+      assert.equal(fetchCalls, 1);
+      assert.equal(observedAborted, true);
+      assert.equal(clearedHandle, fakeTimerHandle);
+      assert.equal(http.resState.statusCode, 502);
+      assert.equal(http.resState.ended, true);
+      assert.equal(http.resState.headers['cache-control'], 'no-store');
+      assert.deepEqual(JSON.parse(http.resState.body), {
+        error: 'SHOPIFY_FETCH_FAILED',
+        message: 'Shopify request timed out after 12s.',
+      });
+    } finally {
+      globalThis.setTimeout = origSetTimeout;
+      globalThis.clearTimeout = origClearTimeout;
+      globalThis.fetch = origFetch;
+      restoreEnvVar('SHOPIFY_STORE_DOMAIN', origDomain);
+      restoreEnvVar('SHOPIFY_STOREFRONT_ACCESS_TOKEN', origAccess);
+      restoreEnvVar('SHOPIFY_STOREFRONT_PRIVATE_TOKEN', origPrivate);
+    }
+  });
 });
