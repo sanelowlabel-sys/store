@@ -20,6 +20,8 @@ import {
   getShopifyCart,
 } from '../lib/shopify';
 import {
+  CART_LOAD_ERROR_MESSAGE,
+  CartLoadStatus,
   CheckoutPreparationController,
   CheckoutPrepState,
   createCheckoutPreparationController,
@@ -125,6 +127,9 @@ interface CartDrawerProps {
   onClose: () => void;
   cart: ShopifyCart | null;
   isLoading: boolean;
+  cartLoadStatus?: CartLoadStatus;
+  cartLoadError?: string | null;
+  onRetryLoadCart?: () => Promise<ShopifyCart | null> | void;
   cartMutationEpoch?: number;
   lastRefreshCommitToken?: number | null;
   getIsMutationPending?: () => boolean;
@@ -141,6 +146,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   onClose,
   cart,
   isLoading,
+  cartLoadStatus,
+  cartLoadError = null,
+  onRetryLoadCart,
   cartMutationEpoch = 0,
   lastRefreshCommitToken = null,
   getIsMutationPending,
@@ -154,6 +162,9 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
   const [promoInput, setPromoInput] = useState('');
   const [promoError, setPromoError] = useState('');
   const [isApplyingPromo, setIsApplyingPromo] = useState(false);
+  const [isRetryInFlight, setIsRetryInFlight] = useState(false);
+  const [showRetryBannerWhileLoading, setShowRetryBannerWhileLoading] = useState(false);
+  const retryLockRef = useRef(false);
 
   const controllerRef = useRef<CheckoutPreparationController | null>(null);
   if (!controllerRef.current) {
@@ -207,8 +218,11 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     });
     if (!isOpen) {
       setPromoError('');
+      setShowRetryBannerWhileLoading(false);
+    } else if (cartLoadStatus === 'ready' && cart !== null) {
+      setShowRetryBannerWhileLoading(false);
     }
-  }, [isOpen, cart, isLoading, isApplyingPromo, cartMutationEpoch, lastRefreshCommitToken]);
+  }, [isOpen, cart, isLoading, isApplyingPromo, cartMutationEpoch, lastRefreshCommitToken, cartLoadStatus]);
 
   // Modal dialog focus management, scoped Escape, Tab containment, and background isolation
   useEffect(() => {
@@ -410,7 +424,30 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
     ? prepState.verifiedCheckoutUrl
     : null;
 
+  const effectiveLoadStatus: CartLoadStatus =
+    cartLoadStatus !== undefined
+      ? cartLoadStatus
+      : isLoading && !cart
+      ? 'loading'
+      : 'ready';
+  const loadErrorMessage =
+    typeof cartLoadError === 'string' && cartLoadError.trim().length > 0
+      ? cartLoadError.trim()
+      : CART_LOAD_ERROR_MESSAGE;
+  const isLoadError =
+    effectiveLoadStatus === 'error' ||
+    (cartLoadStatus !== undefined && effectiveLoadStatus === 'ready' && cart === null);
+  const isRetryingError =
+    showRetryBannerWhileLoading && (effectiveLoadStatus === 'loading' || isRetryInFlight);
+  const shouldShowLoadError = isLoadError || isRetryingError;
+  const isRetryDisabled =
+    isRetryInFlight || effectiveLoadStatus === 'loading' || isLiveMutationPending;
+
   const lines = cart?.lines || [];
+  const isConfirmedEmptyCart =
+    cartLoadStatus !== undefined
+      ? effectiveLoadStatus === 'ready' && cart !== null && lines.length === 0 && !isRetryingError
+      : !isLoading && lines.length === 0 && !isLoadError;
   const totalQuantity = cart?.totalQuantity || 0;
   const headerCurrencyCode =
     (
@@ -432,6 +469,19 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
 
   const discountCodes = cart?.discountCodes || [];
   const applicableCodes = discountCodes.filter((d) => d.applicable);
+
+  const handleRetryCartLoad = async () => {
+    if (retryLockRef.current || isRetryDisabled || !onRetryLoadCart) return;
+    retryLockRef.current = true;
+    setIsRetryInFlight(true);
+    setShowRetryBannerWhileLoading(true);
+    try {
+      await Promise.resolve(onRetryLoadCart());
+    } finally {
+      retryLockRef.current = false;
+      setIsRetryInFlight(false);
+    }
+  };
 
   const handleApplyPromo = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -539,40 +589,126 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
         {/* Cart Item List */}
         <div className="flex-1 min-h-0 overflow-y-auto p-4 sm:p-5 space-y-3.5 sm:space-y-4">
           {lines.length === 0 ? (
-            <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4">
-              <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b] shadow-xs">
-                <ShoppingBag className="w-8 h-8" />
-              </div>
-              <div>
-                <h3 className="text-base font-heading font-extrabold text-[#0f172a]">Your bag is empty</h3>
-                <p className="text-xs text-[#64748b] mt-1 max-w-xs leading-relaxed">
-                  Browse Sanelow apparel and accessories.
-                </p>
-              </div>
-              <button
-                type="button"
-                onClick={() => {
-                  handleCloseDrawer();
-                  onBrowseProducts();
-                }}
-                className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider transition-colors shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
+            shouldShowLoadError ? (
+              <div
+                id="cart-load-error-panel"
+                role="alert"
+                aria-live="polite"
+                className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4"
               >
-                Explore merch
-              </button>
-              {revalidationError && (
-                <div
-                  id="cart-checkout-error"
-                  role="alert"
-                  aria-live="assertive"
-                  className="w-full max-w-xs p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-600 flex items-center gap-2 text-left"
+                <div className="w-16 h-16 rounded-2xl bg-red-50 border border-red-200 flex items-center justify-center text-red-600 shadow-xs">
+                  <AlertCircle className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-heading font-extrabold text-[#0f172a]">
+                    Bag temporarily unavailable
+                  </h3>
+                  <p className="text-xs text-[#64748b] mt-1 max-w-xs leading-relaxed">
+                    {loadErrorMessage}
+                  </p>
+                </div>
+                <button
+                  id="retry-cart-load-btn"
+                  type="button"
+                  onClick={handleRetryCartLoad}
+                  disabled={isRetryDisabled}
+                  className="min-h-[44px] px-5 py-2.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider transition-colors shadow-xs cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed flex items-center justify-center gap-2 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none touch-manipulation"
                 >
-                  <AlertCircle className="w-4 h-4 shrink-0" />
-                  <span>{revalidationError}</span>
+                  {isRetryDisabled ? (
+                    <>
+                      <Loader2 className="w-4 h-4 animate-spin" />
+                      <span>Retrying...</span>
+                    </>
+                  ) : (
+                    <span>Retry</span>
+                  )}
+                </button>
+              </div>
+            ) : !isConfirmedEmptyCart ? (
+              <div
+                id="cart-loading-state"
+                role="status"
+                aria-live="polite"
+                className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4"
+              >
+                <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-red-600 shadow-xs">
+                  <Loader2 className="w-8 h-8 animate-spin" />
+                </div>
+                <div>
+                  <h3 className="text-base font-heading font-extrabold text-[#0f172a]">
+                    Loading your bag...
+                  </h3>
+                  <p className="text-xs text-[#64748b] mt-1 max-w-xs leading-relaxed">
+                    Checking your saved merchandise bag with Shopify.
+                  </p>
+                </div>
+              </div>
+            ) : (
+              <div className="h-full flex flex-col items-center justify-center text-center p-6 space-y-4">
+                <div className="w-16 h-16 rounded-2xl bg-[#f8fafc] border border-[#e2e8f0] flex items-center justify-center text-[#64748b] shadow-xs">
+                  <ShoppingBag className="w-8 h-8" />
+                </div>
+                <div>
+                  <h3 className="text-base font-heading font-extrabold text-[#0f172a]">Your bag is empty</h3>
+                  <p className="text-xs text-[#64748b] mt-1 max-w-xs leading-relaxed">
+                    Browse Sanelow apparel and accessories.
+                  </p>
+                </div>
+                <button
+                  type="button"
+                  onClick={() => {
+                    handleCloseDrawer();
+                    onBrowseProducts();
+                  }}
+                  className="px-5 py-2.5 rounded-xl bg-red-600 hover:bg-[#b91c1c] text-white text-xs font-semibold uppercase tracking-wider transition-colors shadow-xs cursor-pointer focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
+                >
+                  Explore merch
+                </button>
+                {revalidationError && (
+                  <div
+                    id="cart-checkout-error"
+                    role="alert"
+                    aria-live="assertive"
+                    className="w-full max-w-xs p-2.5 rounded-lg bg-red-50 border border-red-200 text-xs text-red-600 flex items-center gap-2 text-left"
+                  >
+                    <AlertCircle className="w-4 h-4 shrink-0" />
+                    <span>{revalidationError}</span>
+                  </div>
+                )}
+              </div>
+            )
+          ) : (
+            <>
+              {shouldShowLoadError && (
+                <div
+                  id="cart-load-error-banner"
+                  role="alert"
+                  aria-live="polite"
+                  className="p-3 rounded-xl bg-amber-50 border border-amber-200 text-xs text-[#0f172a] flex items-center justify-between gap-3"
+                >
+                  <div className="flex items-start gap-2 min-w-0">
+                    <AlertCircle className="w-4 h-4 text-amber-600 shrink-0 mt-0.5" />
+                    <span className="leading-relaxed">{loadErrorMessage}</span>
+                  </div>
+                  <button
+                    id="retry-cart-load-btn"
+                    type="button"
+                    onClick={handleRetryCartLoad}
+                    disabled={isRetryDisabled}
+                    className="min-h-[36px] px-3 py-1.5 rounded-lg bg-white border border-amber-300 hover:bg-amber-100 text-[#0f172a] text-xs font-semibold uppercase tracking-wider transition-colors cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed shrink-0 flex items-center gap-1.5 focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-red-600 motion-reduce:transition-none"
+                  >
+                    {isRetryDisabled ? (
+                      <>
+                        <Loader2 className="w-3.5 h-3.5 animate-spin" />
+                        <span>Retrying...</span>
+                      </>
+                    ) : (
+                      <span>Retry</span>
+                    )}
+                  </button>
                 </div>
               )}
-            </div>
-          ) : (
-            lines.map((line) => {
+              {lines.map((line) => {
               const merchandise = line.merchandise;
               const product = merchandise.product;
               const unitMoney = parseCartMoney(merchandise?.price);
@@ -669,7 +805,8 @@ export const CartDrawer: React.FC<CartDrawerProps> = ({
                   </div>
                 </div>
               );
-            })
+            })}
+            </>
           )}
         </div>
 
