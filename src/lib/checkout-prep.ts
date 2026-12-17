@@ -157,8 +157,15 @@ export async function revalidateExistingCartForCheckout(
 // Parent Store Cart & Checkout Coordinator (used by App.tsx & tests)
 // ============================================================================
 
+export type CartLoadStatus = 'idle' | 'loading' | 'ready' | 'error';
+
+export const CART_LOAD_ERROR_MESSAGE =
+  'Your bag is temporarily unavailable. Please try again.';
+
 export interface StoreCartState {
   cart: ShopifyCart | null;
+  cartLoadStatus: CartLoadStatus;
+  cartLoadError: string | null;
   isLoading: boolean;
   isAddPending: boolean;
   isRevalidating: boolean;
@@ -247,8 +254,11 @@ export function isConfirmedAddToCartResult(result: unknown): boolean {
 export function createStoreCartCheckoutCoordinator(
   deps: StoreCartCoordinatorDeps
 ): StoreCartCheckoutCoordinator {
+  const initialCart = deps.initialCart ?? null;
   let state: StoreCartState = {
-    cart: deps.initialCart ?? null,
+    cart: initialCart,
+    cartLoadStatus: initialCart ? 'ready' : 'idle',
+    cartLoadError: null,
     isLoading: false,
     isAddPending: false,
     isRevalidating: false,
@@ -260,6 +270,7 @@ export function createStoreCartCheckoutCoordinator(
   let activeMutationCount = 0;
   let activeAddCount = 0;
   let latestRevalidateSeq = 0;
+  let latestLoadSeq = 0;
   const listeners = new Set<StoreCartListener>();
 
   const emit = () => {
@@ -296,30 +307,43 @@ export function createStoreCartCheckoutCoordinator(
     state = {
       ...state,
       cart: nextCart,
+      cartLoadStatus: 'ready',
+      cartLoadError: null,
       mutationEpoch: state.mutationEpoch + 1,
       lastRefreshCommitToken: null,
     };
     emit();
   };
 
-  const endMutation = () => {
-    activeMutationCount = Math.max(0, activeMutationCount - 1);
+  const settlePendingWorkState = () => {
+    const nextIsLoading = activeMutationCount > 0;
+    const nextIsAddPending = activeAddCount > 0;
+    const shouldSettleAbortedLoad =
+      !nextIsLoading && state.cartLoadStatus === 'loading';
+
     state = {
       ...state,
-      isLoading: activeMutationCount > 0,
+      isLoading: nextIsLoading,
+      isAddPending: nextIsAddPending,
+      ...(shouldSettleAbortedLoad
+        ? {
+            cartLoadStatus: 'error' as const,
+            cartLoadError: CART_LOAD_ERROR_MESSAGE,
+          }
+        : {}),
     };
     emit();
+  };
+
+  const endMutation = () => {
+    activeMutationCount = Math.max(0, activeMutationCount - 1);
+    settlePendingWorkState();
   };
 
   const endAddMutation = () => {
     activeAddCount = Math.max(0, activeAddCount - 1);
     activeMutationCount = Math.max(0, activeMutationCount - 1);
-    state = {
-      ...state,
-      isLoading: activeMutationCount > 0,
-      isAddPending: activeAddCount > 0,
-    };
-    emit();
+    settlePendingWorkState();
   };
 
   return {
@@ -341,18 +365,53 @@ export function createStoreCartCheckoutCoordinator(
     isAddPending: () => activeAddCount > 0,
 
     loadCart: async () => {
-      const startEpoch = beginMutation();
+      const loadSeq = ++latestLoadSeq;
+      activeMutationCount += 1;
+      const startEpoch = state.mutationEpoch + 1;
+      state = {
+        ...state,
+        cartLoadStatus: 'loading',
+        cartLoadError: null,
+        isLoading: true,
+        mutationEpoch: startEpoch,
+        lastRefreshCommitToken: null,
+      };
+      emit();
+
       try {
         const cart = await deps.getOrCreateCart();
-        if (cart && state.mutationEpoch === startEpoch) {
+        if (loadSeq !== latestLoadSeq || state.mutationEpoch !== startEpoch) {
+          return null;
+        }
+        if (
+          cart &&
+          typeof cart.id === 'string' &&
+          cart.id.trim().length > 0 &&
+          Array.isArray(cart.lines)
+        ) {
           commitMutationCart(cart);
           return cart;
         }
+        state = {
+          ...state,
+          cartLoadStatus: 'error',
+          cartLoadError: CART_LOAD_ERROR_MESSAGE,
+        };
+        emit();
         return null;
       } catch {
+        if (loadSeq === latestLoadSeq && state.mutationEpoch === startEpoch) {
+          state = {
+            ...state,
+            cartLoadStatus: 'error',
+            cartLoadError: CART_LOAD_ERROR_MESSAGE,
+          };
+          emit();
+        }
         return null;
       } finally {
-        endMutation();
+        activeMutationCount = Math.max(0, activeMutationCount - 1);
+        settlePendingWorkState();
       }
     },
 
@@ -501,6 +560,8 @@ export function createStoreCartCheckoutCoordinator(
             state = {
               ...state,
               cart: freshCart,
+              cartLoadStatus: 'ready',
+              cartLoadError: null,
               lastRefreshCommitToken: refreshToken ?? revalidateSeq,
             };
             emit();
