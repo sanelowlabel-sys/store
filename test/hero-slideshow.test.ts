@@ -799,6 +799,13 @@ describe('HeroBanner full-width editorial slideshow & overlay CTAs (MockDocument
 
     try {
       const section = dom.getById('hero-look-slideshow')!;
+      const sectionClasses = section.className.trim().split(/\s+/);
+      assert.ok(sectionClasses.includes('relative'), 'Hero must remain positioned in normal flow');
+      assert.ok(sectionClasses.includes('isolate'), 'Hero outer section must create an isolated stacking context');
+      assert.ok(sectionClasses.includes('z-0'), 'Hero outer stacking context must sit at z-0 below sticky Navbar z-40');
+      assert.equal(sectionClasses.includes('sticky'), false, 'Hero must remain in normal flow');
+      assert.equal(sectionClasses.includes('fixed'), false, 'Hero must remain in normal flow');
+      assert.ok(sectionClasses.includes('overflow-x-clip'), 'Hero must clip horizontal overflow');
       assert.ok(section.className.includes('w-full'), 'Hero must span full viewport width');
       assert.ok(section.className.includes('bg-[#0f172a]'), 'Hero must use unified navy canvas without contrasting pale stage strip');
       assert.ok(!section.className.includes('bg-[#f8fafc]'), 'Hero must not have contrasting pale background');
