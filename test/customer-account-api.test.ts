@@ -10584,5 +10584,649 @@ test('Shopify Customer Account API & Custom Dashboard Specifications', async (t)
   });
 });
 
+// ============================================================================
+// Preview-Only Tester Shutdown Page & Handler Tests
+// ============================================================================
+test('Preview-Only Tester Shutdown Page & Kill-Switch Contracts', async (t) => {
+  const vm = await import('node:vm');
+
+  const syntheticSecret = 'a'.repeat(64);
+  const wrongSecret = 'b'.repeat(64);
+  const previewOrigin = 'https://store-git-recovery-design-review-sanelows-projects.vercel.app';
+
+  const savedEnv = {
+    NODE_ENV: process.env.NODE_ENV,
+    VERCEL_ENV: process.env.VERCEL_ENV,
+    SITE_URL: process.env.SITE_URL,
+    VITE_SITE_URL: process.env.VITE_SITE_URL,
+    CUSTOMER_ACCOUNT_TESTING_ENABLED: process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED,
+    CUSTOMER_ACCOUNT_TESTER_SECRET: process.env.CUSTOMER_ACCOUNT_TESTER_SECRET,
+    ENABLE_CUSTOM_CUSTOMER_ACCOUNTS: process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
+    VITE_ENABLE_CUSTOM_CUSTOMER_ACCOUNTS: process.env.VITE_ENABLE_CUSTOM_CUSTOMER_ACCOUNTS,
+  };
+
+  function restoreEnv() {
+    for (const [k, v] of Object.entries(savedEnv)) {
+      if (v === undefined) delete process.env[k];
+      else process.env[k] = v;
+    }
+  }
+
+  function makeReqRes(options: {
+    method: string;
+    url: string;
+    headers?: Record<string, string>;
+    body?: string;
+  }) {
+    const req: any = options.body !== undefined
+      ? Readable.from([Buffer.from(options.body, 'utf8')])
+      : Readable.from([]);
+    req.method = options.method;
+    req.url = options.url;
+    req.headers = Object.fromEntries(
+      Object.entries(options.headers || {}).map(([k, v]) => [k.toLowerCase(), v])
+    );
+    req.socket = { remoteAddress: '198.51.100.77' };
+
+    const headers: Record<string, any> = {};
+    let body = '';
+    const res: any = new EventEmitter();
+    res.statusCode = 200;
+    res.headersSent = false;
+    res.setHeader = (name: string, val: any) => {
+      headers[name.toLowerCase()] = val;
+    };
+    res.getHeader = (name: string) => headers[name.toLowerCase()];
+    res.end = (chunk?: any) => {
+      if (chunk !== undefined) body += Buffer.isBuffer(chunk) ? chunk.toString('utf8') : String(chunk);
+      res.headersSent = true;
+      res.emit('finish');
+    };
+
+    return { req, res, headers, getBody: () => body };
+  }
+
+  function extractInlineScriptAndNonce(html: string): { nonce: string; script: string } {
+    const match = html.match(/<script nonce="([^"]+)">([\s\S]*?)<\/script>/);
+    assert.ok(match, 'Expected a single nonce-protected inline script tag');
+    return { nonce: match[1], script: match[2] };
+  }
+
+  function createSyntheticDom(inlineScript: string, fetchImpl: (...args: any[]) => Promise<any>) {
+    const makeEl = (initial: Record<string, any> = {}) => {
+      const listeners: Record<string, Array<(ev: any) => void>> = {};
+      const attrs: Record<string, string> = {};
+      return {
+        value: '',
+        disabled: false,
+        textContent: '',
+        style: {} as Record<string, string>,
+        ...initial,
+        setAttribute(k: string, v: string) { attrs[k] = v; },
+        getAttribute(k: string) { return attrs[k] ?? null; },
+        addEventListener(type: string, fn: (ev: any) => void) {
+          if (!listeners[type]) listeners[type] = [];
+          listeners[type].push(fn);
+        },
+        dispatch(type: string, ev: any = { preventDefault() {} }) {
+          for (const fn of listeners[type] || []) fn(ev);
+        },
+      };
+    };
+
+    const form = makeEl();
+    const confirmInput = makeEl();
+    const secretInput = makeEl();
+    const submitBtn = makeEl({ disabled: true });
+    const statusEl = makeEl();
+    const elements: Record<string, any> = {
+      shutdownForm: form,
+      confirm: confirmInput,
+      secret: secretInput,
+      submitBtn,
+      status: statusEl,
+    };
+
+    let nextTimerId = 1;
+    const timers = new Map<number, { fn: () => void; ms: number; cleared: boolean }>();
+
+    const context: Record<string, any> = {
+      document: {
+        getElementById(id: string) {
+          return elements[id] || null;
+        },
+      },
+      fetch: fetchImpl,
+      AbortController,
+      TextDecoder,
+      TextEncoder,
+      Uint8Array,
+      Promise,
+      JSON,
+      Object,
+      Array,
+      Number,
+      String,
+      Error,
+      setTimeout(fn: () => void, ms: number) {
+        const id = nextTimerId++;
+        timers.set(id, { fn, ms, cleared: false });
+        return id;
+      },
+      clearTimeout(id: number) {
+        const entry = timers.get(id);
+        if (entry) entry.cleared = true;
+      },
+      console: {
+        log() { throw new Error('console.log must not be called'); },
+        warn() { throw new Error('console.warn must not be called'); },
+        error() { throw new Error('console.error must not be called'); },
+      },
+    };
+
+    vm.runInNewContext(inlineScript, context);
+    return { form, confirmInput, secretInput, submitBtn, statusEl, timers };
+  }
+
+  async function flushMicrotasks(ticks = 12) {
+    for (let i = 0; i < ticks; i++) {
+      await Promise.resolve();
+    }
+  }
+
+  function makeJsonResponse(status: number, body: string, contentType = 'application/json; charset=utf-8', extraHeaders: Record<string, string> = {}) {
+    const hdrs = new Map<string, string>([
+      ['content-type', contentType],
+      ...Object.entries(extraHeaders).map(([k, v]) => [k.toLowerCase(), v] as [string, string]),
+    ]);
+    const bytes = new TextEncoder().encode(body);
+    let read = false;
+    let cancelled = false;
+    return {
+      status,
+      headers: { get: (name: string) => hdrs.get(name.toLowerCase()) ?? null },
+      body: {
+        getReader() {
+          return {
+            async read() {
+              if (read) return { done: true, value: undefined };
+              read = true;
+              return { done: false, value: bytes };
+            },
+            async cancel() {
+              cancelled = true;
+            },
+          };
+        },
+      },
+      wasCancelled: () => cancelled,
+    };
+  }
+
+  t.afterEach(() => {
+    restoreEnv();
+    clearInMemorySessionStoreForTest();
+    setSessionStoreForTest(null);
+  });
+
+  await t.test('denies non-Preview environments, disabled testing, and non-GET methods', async () => {
+    process.env.SITE_URL = previewOrigin;
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+    process.env.CUSTOMER_ACCOUNT_TESTER_SECRET = syntheticSecret;
+    delete process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+    delete process.env.VITE_ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+
+    for (const envVal of ['production', 'development', undefined]) {
+      if (envVal === undefined) delete process.env.VERCEL_ENV;
+      else process.env.VERCEL_ENV = envVal;
+
+      const { req, res, getBody } = makeReqRes({ method: 'GET', url: '/api/auth?action=tester-shutdown' });
+      await authHandler(req, res);
+      assert.equal(res.statusCode, 404, `VERCEL_ENV=${String(envVal)} must return 404`);
+      assert.equal(JSON.parse(getBody()).error, 'NOT_FOUND');
+      assert.ok(!getBody().includes('<form'), 'Must not leak form HTML outside Preview');
+    }
+
+    process.env.VERCEL_ENV = 'preview';
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'false';
+    {
+      const { req, res, getBody } = makeReqRes({ method: 'GET', url: '/api/auth?action=tester-shutdown' });
+      await authHandler(req, res);
+      assert.equal(res.statusCode, 403);
+      assert.equal(JSON.parse(getBody()).error, 'TESTING_DISABLED');
+    }
+
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+    for (const method of ['POST', 'PUT', 'DELETE']) {
+      const { req, res, headers } = makeReqRes({ method, url: '/api/auth?action=tester-shutdown' });
+      await authHandler(req, res);
+      assert.equal(res.statusCode, 405);
+      assert.equal(headers['allow'], 'GET');
+    }
+  });
+
+  await t.test('Preview GET serves strict CSP, isolation headers, and safe HTML invariants', async () => {
+    process.env.VERCEL_ENV = 'preview';
+    process.env.SITE_URL = previewOrigin;
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+    process.env.CUSTOMER_ACCOUNT_TESTER_SECRET = syntheticSecret;
+
+    const first = makeReqRes({ method: 'GET', url: '/api/auth?action=tester-shutdown' });
+    await authHandler(first.req, first.res);
+    assert.equal(first.res.statusCode, 200);
+    assert.equal(first.headers['content-type'], 'text/html; charset=utf-8');
+    assert.ok(String(first.headers['cache-control']).includes('no-store'));
+    assert.equal(first.headers['x-robots-tag'], 'noindex, nofollow, noarchive');
+    assert.equal(first.headers['referrer-policy'], 'same-origin');
+
+    const html = first.getBody();
+    const { nonce, script } = extractInlineScriptAndNonce(html);
+    assert.ok(html.includes(`<style nonce="${nonce}">`));
+    const csp = String(first.headers['content-security-policy']);
+    assert.ok(csp.includes(`script-src 'nonce-${nonce}'`));
+    assert.ok(csp.includes(`style-src 'nonce-${nonce}'`));
+    assert.ok(csp.includes("connect-src 'self'"));
+    assert.ok(csp.includes("form-action 'none'"));
+    assert.ok(csp.includes("frame-ancestors 'none'"));
+    assert.ok(csp.includes("base-uri 'none'"));
+
+    assert.ok(!/https?:\/\//i.test(html), 'Must contain zero external URLs');
+    assert.ok(!html.includes('kill: false') && !html.includes('"kill":false'));
+    assert.ok(!/localStorage|sessionStorage|history\.|console\./.test(script));
+    assert.ok(html.includes('type="password" id="secret" autocomplete="off"'));
+
+    const second = makeReqRes({ method: 'GET', url: '/api/auth?action=tester-shutdown' });
+    await authHandler(second.req, second.res);
+    const secondNonce = extractInlineScriptAndNonce(second.getBody()).nonce;
+    assert.notEqual(secondNonce, nonce, 'CSP nonce must be freshly generated per request');
+  });
+
+  await t.test('preserves exact Origin/Referer validation, secret check, rate limit, partial-write failure, and post-shutdown denial', async () => {
+    const memStore = new InMemorySessionStore();
+    setSessionStoreForTest(memStore);
+    process.env.VERCEL_ENV = 'preview';
+    process.env.SITE_URL = previewOrigin;
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+    process.env.CUSTOMER_ACCOUNT_TESTER_SECRET = syntheticSecret;
+    delete process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+    delete process.env.VITE_ENABLE_CUSTOM_CUSTOMER_ACCOUNTS;
+
+    // Verify public-account flags are off before asserting disabled-state responses
+    assert.ok(process.env.ENABLE_CUSTOM_CUSTOMER_ACCOUNTS !== 'true');
+    assert.ok(process.env.VITE_ENABLE_CUSTOM_CUSTOMER_ACCOUNTS !== 'true');
+
+    // Missing Origin with matching valid Referer is accepted by existing validateExactOrigin()
+    const validRefererOnly = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: {
+        referer: `${previewOrigin}/api/auth?action=tester-shutdown`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ secret: wrongSecret, kill: true }),
+    });
+    assert.equal(validateExactOrigin(validRefererOnly.req, previewOrigin), true);
+    await authHandler(validRefererOnly.req, validRefererOnly.res);
+    assert.equal(validRefererOnly.res.statusCode, 401);
+    assert.equal(JSON.parse(validRefererOnly.getBody()).error, 'UNAUTHORIZED');
+
+    // Missing Origin with mismatched Referer is rejected
+    const badRefererOnly = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: {
+        referer: 'https://other.example.com/page',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    assert.equal(validateExactOrigin(badRefererOnly.req, previewOrigin), false);
+    await authHandler(badRefererOnly.req, badRefererOnly.res);
+    assert.equal(badRefererOnly.res.statusCode, 403);
+    assert.equal(JSON.parse(badRefererOnly.getBody()).error, 'CSRF_VALIDATION_FAILED');
+
+    // Origin: null with valid Referer is still rejected (no fallback when Origin is present)
+    const nullOrigin = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: {
+        origin: 'null',
+        referer: `${previewOrigin}/api/auth?action=tester-shutdown`,
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    assert.equal(validateExactOrigin(nullOrigin.req, previewOrigin), false);
+    await authHandler(nullOrigin.req, nullOrigin.res);
+    assert.equal(nullOrigin.res.statusCode, 403);
+    assert.equal(JSON.parse(nullOrigin.getBody()).error, 'CSRF_VALIDATION_FAILED');
+
+    // Missing both Origin and Referer is rejected
+    const noOriginOrReferer = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: { 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    assert.equal(validateExactOrigin(noOriginOrReferer.req, previewOrigin), false);
+    await authHandler(noOriginOrReferer.req, noOriginOrReferer.res);
+    assert.equal(noOriginOrReferer.res.statusCode, 403);
+
+    // None of the rejected requests engaged the kill switch
+    for (const key of ALL_TESTER_KILL_SWITCH_KEYS) {
+      assert.equal(await memStore.getRaw(key), null);
+    }
+
+    // Deployed-mode shared rate-limit bucket (max 2 attempts / 15 min)
+    process.env.NODE_ENV = 'production';
+    const rlStore = new InMemorySessionStore();
+    setSessionStoreForTest(rlStore);
+    for (let i = 0; i < 2; i++) {
+      const attempt = makeReqRes({
+        method: 'POST',
+        url: '/api/auth?action=tester-kill',
+        headers: { origin: previewOrigin, 'content-type': 'application/json' },
+        body: JSON.stringify({ secret: wrongSecret, kill: true }),
+      });
+      await authHandler(attempt.req, attempt.res);
+      assert.equal(attempt.res.statusCode, 401);
+    }
+    const thirdAttempt = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: { origin: previewOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    await authHandler(thirdAttempt.req, thirdAttempt.res);
+    assert.equal(thirdAttempt.res.statusCode, 429);
+    assert.equal(JSON.parse(thirdAttempt.getBody()).error, 'RATE_LIMIT_EXCEEDED');
+    assert.ok(thirdAttempt.headers['retry-after']);
+    process.env.NODE_ENV = 'test';
+
+    // Partial write failure on 2nd key returns 500 STORAGE_WRITE_FAILED but still fails closed
+    const partialStore = new InMemorySessionStore();
+    const origSetRaw = partialStore.setRaw.bind(partialStore);
+    let killWrites = 0;
+    partialStore.setRaw = async (key: string, val: string, ttl?: number) => {
+      if ((ALL_TESTER_KILL_SWITCH_KEYS as readonly string[]).includes(key)) {
+        killWrites++;
+        if (killWrites === 2) throw new Error('SIMULATED_PARTIAL_WRITE_FAILURE');
+      }
+      return origSetRaw(key, val, ttl);
+    };
+    setSessionStoreForTest(partialStore);
+    const partialReq = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: { origin: previewOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    await authHandler(partialReq.req, partialReq.res);
+    assert.equal(partialReq.res.statusCode, 500);
+    assert.equal(JSON.parse(partialReq.getBody()).error, 'STORAGE_WRITE_FAILED');
+    assert.equal(await isTesterKillSwitchActive(), true, 'First written key must fail closed');
+
+    // Successful shutdown sets all 3 keys and blocks protected endpoints when public flags are off
+    setSessionStoreForTest(memStore);
+    const testerSessionId = 'c'.repeat(64);
+    const now = Date.now();
+    await memStore.setRaw(
+      `sanelow:tester_sess:${testerSessionId}`,
+      JSON.stringify({ createdAt: now, expiresAt: now + TESTER_SESSION_TTL_SECONDS * 1000 }),
+      TESTER_SESSION_TTL_SECONDS
+    );
+    const killOk = makeReqRes({
+      method: 'POST',
+      url: '/api/auth?action=tester-kill',
+      headers: { origin: previewOrigin, 'content-type': 'application/json' },
+      body: JSON.stringify({ secret: syntheticSecret, kill: true }),
+    });
+    await authHandler(killOk.req, killOk.res);
+    assert.equal(killOk.res.statusCode, 200);
+    assert.deepEqual(JSON.parse(killOk.getBody()), { success: true, killSwitchActive: true });
+    for (const key of ALL_TESTER_KILL_SWITCH_KEYS) {
+      assert.equal(await memStore.getRaw(key), '1');
+    }
+
+    const custDenied = makeReqRes({
+      method: 'GET',
+      url: '/api/customer?action=dashboard',
+      headers: { cookie: `${TESTER_COOKIE_NAME}=${testerSessionId}` },
+    });
+    await customerHandler(custDenied.req, custDenied.res);
+    assert.equal(custDenied.res.statusCode, 403);
+    assert.equal(JSON.parse(custDenied.getBody()).error, 'FEATURE_DISABLED');
+
+    const statusDenied = makeReqRes({
+      method: 'GET',
+      url: '/api/auth?action=status',
+      headers: { cookie: `${TESTER_COOKIE_NAME}=${testerSessionId}` },
+    });
+    await authHandler(statusDenied.req, statusDenied.res);
+    assert.equal(statusDenied.res.statusCode, 200);
+    const statusJson = JSON.parse(statusDenied.getBody());
+    assert.equal(statusJson.enabled, false);
+    assert.equal(statusJson.isTester, false);
+    assert.equal(statusJson.authenticated, false);
+    assert.equal(statusJson.customer, null);
+    assert.ok(await memStore.getRaw(`sanelow:tester_sess:${testerSessionId}`), 'Tester record remains until expiry/cleanup');
+  });
+
+  await t.test('extracted client script enforces locking, secret clearing, strict error allowlist, bounded reads, and body timeout', async () => {
+    process.env.VERCEL_ENV = 'preview';
+    process.env.SITE_URL = previewOrigin;
+    process.env.CUSTOMER_ACCOUNT_TESTING_ENABLED = 'true';
+    process.env.CUSTOMER_ACCOUNT_TESTER_SECRET = syntheticSecret;
+
+    const page = makeReqRes({ method: 'GET', url: '/api/auth?action=tester-shutdown' });
+    await authHandler(page.req, page.res);
+    const { script } = extractInlineScriptAndNonce(page.getBody());
+
+    // Helper to run one submission scenario
+    async function runScenario(fetchImpl: (...args: any[]) => Promise<any>) {
+      let calls = 0;
+      let lastArgs: any[] = [];
+      const dom = createSyntheticDom(script, (...args: any[]) => {
+        calls++;
+        lastArgs = args;
+        return fetchImpl(...args);
+      });
+      dom.confirmInput.value = 'SHUT DOWN PREVIEW';
+      dom.secretInput.value = syntheticSecret;
+      dom.confirmInput.dispatch('input');
+      dom.secretInput.dispatch('input');
+      assert.equal(dom.submitBtn.disabled, false);
+
+      dom.form.dispatch('submit', { preventDefault() {} });
+      assert.equal(dom.secretInput.value, '', 'Secret input must clear immediately');
+      assert.equal(dom.confirmInput.value, '', 'Confirm input must clear immediately');
+      assert.equal(dom.submitBtn.disabled, true, 'Submit button must disable immediately');
+
+      // Attempt repeated click/submit immediately while pending
+      dom.confirmInput.value = 'SHUT DOWN PREVIEW';
+      dom.secretInput.value = syntheticSecret;
+      dom.form.dispatch('submit', { preventDefault() {} });
+      await flushMicrotasks();
+
+      // Attempt another submit after completion
+      dom.confirmInput.value = 'SHUT DOWN PREVIEW';
+      dom.secretInput.value = syntheticSecret;
+      dom.confirmInput.dispatch('input');
+      dom.secretInput.dispatch('input');
+      assert.equal(dom.submitBtn.disabled, true, 'Page view must stay permanently locked');
+      dom.form.dispatch('submit', { preventDefault() {} });
+      await flushMicrotasks();
+
+      assert.equal(calls, 1, 'Must send exactly one POST request');
+      assert.equal(lastArgs[0], '/api/auth?action=tester-kill');
+      assert.equal(lastArgs[1].method, 'POST');
+      assert.equal(lastArgs[1].credentials, 'same-origin');
+      assert.equal(lastArgs[1].cache, 'no-store');
+      assert.equal(lastArgs[1].redirect, 'error');
+      assert.deepEqual(JSON.parse(lastArgs[1].body), { secret: syntheticSecret, kill: true });
+      assert.ok(!dom.statusEl.textContent.includes(syntheticSecret), 'Status must never contain secret');
+      return dom;
+    }
+
+    // Confirmed 200
+    {
+      const dom = await runScenario(async () =>
+        makeJsonResponse(200, JSON.stringify({ success: true, killSwitchActive: true }))
+      );
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'confirmed');
+    }
+
+    // Allowlisted error codes show specific messages
+    for (const [status, code, expectedSubstring] of [
+      [401, 'UNAUTHORIZED', 'invalid tester secret'],
+      [403, 'CSRF_VALIDATION_FAILED', 'origin did not match'],
+      [403, 'TESTING_DISABLED', 'disabled in server configuration'],
+      [429, 'RATE_LIMIT_EXCEEDED', 'Rate limit exceeded'],
+      [500, 'STORAGE_CONFIG_ERROR', 'storage configuration error'],
+      [500, 'STORAGE_WRITE_FAILED', 'storage write error'],
+    ] as const) {
+      const dom = await runScenario(async () =>
+        makeJsonResponse(status, JSON.stringify({ error: code }))
+      );
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'rejected');
+      assert.ok(dom.statusEl.textContent.includes(expectedSubstring));
+    }
+
+    // Non-allowlisted codes, mismatched status/code, non-JSON, arrays, bad booleans => generic unconfirmed
+    const genericCases: Array<() => Promise<any>> = [
+      async () => makeJsonResponse(401, JSON.stringify({ error: 'CUSTOM_SECRET_LEAK' })),
+      async () => makeJsonResponse(403, JSON.stringify({ error: 'UNAUTHORIZED' })),
+      async () => makeJsonResponse(403, JSON.stringify({ error: '__proto__' })),
+      async () => makeJsonResponse(401, JSON.stringify({ error: 'UNAUTHORIZED' }), 'text/html'),
+      async () => makeJsonResponse(200, JSON.stringify({ success: true, killSwitchActive: true }), 'text/html'),
+      async () => makeJsonResponse(200, JSON.stringify([{ success: true, killSwitchActive: true }])),
+      async () => makeJsonResponse(200, JSON.stringify({ success: true, killSwitchActive: false })),
+      async () => makeJsonResponse(200, '{invalid-json'),
+    ];
+    for (const fn of genericCases) {
+      const dom = await runScenario(fn);
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'unconfirmed');
+      assert.ok(dom.statusEl.textContent.includes('Shutdown NOT confirmed'));
+      assert.ok(!dom.statusEl.textContent.includes('CUSTOM_SECRET_LEAK'));
+    }
+
+    // Oversized declared Content-Length rejected without reading body
+    {
+      const resp = makeJsonResponse(200, '{"success":true,"killSwitchActive":true}', 'application/json', {
+        'content-length': '20000',
+      });
+      const dom = await runScenario(async () => resp);
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'unconfirmed');
+      assert.ok(dom.statusEl.textContent.includes('oversized'));
+    }
+
+    // Oversized streamed body without Content-Length cancels reader
+    {
+      let cancelled = false;
+      const bigChunk = new Uint8Array(10000);
+      let reads = 0;
+      const dom = await runScenario(async () => ({
+        status: 200,
+        headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        body: {
+          getReader() {
+            return {
+              async read() {
+                reads++;
+                if (reads <= 3) return { done: false, value: bigChunk };
+                return { done: true, value: undefined };
+              },
+              async cancel() {
+                cancelled = true;
+              },
+            };
+          },
+        },
+      }));
+      assert.equal(cancelled, true, 'Reader must be cancelled when stream exceeds cap');
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'unconfirmed');
+      assert.ok(dom.statusEl.textContent.includes('oversized'));
+    }
+
+    // Timeout covers stalled body reading after 200 headers
+    {
+      let cancelled = false;
+      let calls = 0;
+      const dom = createSyntheticDom(script, async () => {
+        calls++;
+        return {
+          status: 200,
+          headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+          body: {
+            getReader() {
+              return {
+                read() {
+                  return new Promise(() => {}); // stalls forever
+                },
+                async cancel() {
+                  cancelled = true;
+                },
+              };
+            },
+          },
+        };
+      });
+      dom.confirmInput.value = 'SHUT DOWN PREVIEW';
+      dom.secretInput.value = syntheticSecret;
+      dom.form.dispatch('submit', { preventDefault() {} });
+      await flushMicrotasks();
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'pending');
+
+      // Trigger the 15s timeout callback
+      assert.equal(dom.timers.size, 1);
+      const timerEntry = Array.from(dom.timers.values())[0];
+      assert.equal(timerEntry.ms, 15000);
+      assert.equal(timerEntry.cleared, false, 'Timeout must remain active during body reading');
+      timerEntry.fn();
+      await flushMicrotasks();
+
+      assert.equal(cancelled, true, 'Stalled body reader must be cancelled on timeout');
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'ambiguous');
+      assert.ok(dom.statusEl.textContent.includes('may or may not have happened'));
+      assert.equal(calls, 1, 'No automatic retry on timeout');
+      assert.equal(dom.submitBtn.disabled, true, 'Button stays locked after timeout');
+    }
+
+    // Missing body.getReader fails closed without calling text() or any whole-body reader
+    {
+      let wholeBodyReaderCalled = false;
+      const failIfCalled = async () => {
+        wholeBodyReaderCalled = true;
+        throw new Error('WHOLE_BODY_READER_MUST_NOT_BE_CALLED');
+      };
+      const dom = await runScenario(async () => ({
+        status: 200,
+        headers: { get: (n: string) => (n.toLowerCase() === 'content-type' ? 'application/json' : null) },
+        body: null,
+        text: failIfCalled,
+        arrayBuffer: failIfCalled,
+        blob: failIfCalled,
+        json: failIfCalled,
+        bytes: failIfCalled,
+      }));
+      assert.equal(wholeBodyReaderCalled, false, 'Must not call text() or any whole-body reader');
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'unconfirmed');
+      assert.ok(dom.statusEl.textContent.includes('Shutdown NOT confirmed'));
+      assert.ok(!dom.statusEl.textContent.includes('Confirmed (HTTP 200)'));
+      assert.equal(dom.submitBtn.disabled, true, 'Button stays locked when reader is unavailable');
+    }
+
+    // Network/redirect error shows ambiguous outcome and stays locked
+    {
+      const dom = await runScenario(async () => {
+        throw new TypeError('Failed to fetch');
+      });
+      assert.equal(dom.statusEl.getAttribute('data-state'), 'ambiguous');
+      assert.ok(dom.statusEl.textContent.includes('may or may not have happened'));
+    }
+  });
+});
+
+
 
 
