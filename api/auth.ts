@@ -2368,6 +2368,355 @@ export default async function handler(req: IncomingMessage, res: ServerResponse)
       return;
     }
 
+    if (action === 'tester-shutdown') {
+      if (req.method !== 'GET') {
+        res.statusCode = 405;
+        res.setHeader('Allow', 'GET');
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'Method not allowed. Use GET.' }));
+        return;
+      }
+
+      if (process.env.VERCEL_ENV !== 'preview') {
+        res.statusCode = 404;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'NOT_FOUND' }));
+        return;
+      }
+
+      if (!isTestingEnabled()) {
+        res.statusCode = 403;
+        res.setHeader('Content-Type', 'application/json');
+        res.end(JSON.stringify({ error: 'TESTING_DISABLED', message: 'Testing is currently disabled.' }));
+        return;
+      }
+
+      const nonce = crypto.randomBytes(16).toString('base64');
+      res.statusCode = 200;
+      res.setHeader('Content-Type', 'text/html; charset=utf-8');
+      res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate');
+      res.setHeader('Referrer-Policy', 'same-origin');
+      res.setHeader(
+        'Content-Security-Policy',
+        `default-src 'none'; script-src 'nonce-${nonce}'; style-src 'nonce-${nonce}'; connect-src 'self'; form-action 'none'; base-uri 'none'; frame-ancestors 'none'; img-src 'none'; font-src 'none'`
+      );
+      res.end(`<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="robots" content="noindex, nofollow, noarchive" />
+  <title>Preview Tester Shutdown</title>
+  <style nonce="${nonce}">
+    body { font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, sans-serif; background: #09090b; color: #f4f4f5; display: flex; align-items: center; justify-content: center; min-height: 100vh; margin: 0; padding: 1rem; }
+    .card { background: #18181b; border: 1px solid #27272a; border-radius: 1rem; padding: 2rem; max-width: 30rem; width: 100%; box-shadow: 0 10px 25px rgba(0,0,0,0.5); }
+    h1 { font-size: 1.25rem; font-weight: 700; margin-top: 0; margin-bottom: 0.5rem; letter-spacing: -0.025em; }
+    p { font-size: 0.875rem; color: #a1a1aa; line-height: 1.5; margin-bottom: 1rem; }
+    .note { font-size: 0.8125rem; color: #d4d4d8; background: #27272a; border: 1px solid #3f3f46; border-radius: 0.5rem; padding: 0.75rem; margin-bottom: 1.25rem; }
+    label { display: block; font-size: 0.75rem; font-weight: 600; text-transform: uppercase; letter-spacing: 0.05em; margin-bottom: 0.5rem; color: #d4d4d8; }
+    input { width: 100%; box-sizing: border-box; background: #27272a; border: 1px solid #3f3f46; border-radius: 0.5rem; padding: 0.75rem 1rem; color: #fff; font-family: monospace; font-size: 0.875rem; margin-bottom: 1.25rem; outline: none; }
+    input:focus { border-color: #ef4444; }
+    input:disabled { opacity: 0.6; cursor: not-allowed; }
+    button { width: 100%; background: #dc2626; color: #fff; font-weight: 600; border: none; border-radius: 0.5rem; padding: 0.75rem 1rem; cursor: pointer; font-size: 0.875rem; transition: background 0.15s; }
+    button:hover:not(:disabled) { background: #b91c1c; }
+    button:disabled { background: #52525b; cursor: not-allowed; }
+    .badge { display: inline-block; font-size: 0.6875rem; font-weight: 700; text-transform: uppercase; padding: 0.2rem 0.5rem; border-radius: 9999px; background: #7f1d1d; color: #fca5a5; margin-bottom: 0.75rem; }
+    .status { display: none; margin-top: 1.25rem; padding: 0.75rem 1rem; border-radius: 0.5rem; font-size: 0.875rem; line-height: 1.45; border: 1px solid #3f3f46; background: #27272a; color: #f4f4f5; }
+    .status[data-state="confirmed"] { border-color: #16a34a; background: #052e16; color: #bbf7d0; }
+    .status[data-state="rejected"], .status[data-state="unconfirmed"], .status[data-state="ambiguous"] { border-color: #ca8a04; background: #422006; color: #fef08a; }
+    .status[data-state="pending"] { border-color: #52525b; background: #27272a; color: #e4e4e7; }
+  </style>
+</head>
+<body>
+  <div class="card">
+    <span class="badge">Preview Only</span>
+    <h1>Preview Tester Kill Switch</h1>
+    <p>Engages the Preview tester kill switch to disable tester access and block linked tester-gated sessions. There is no control on this page to re-enable testing.</p>
+    <div class="note">Shared rate-limit notice: deployed tester endpoints share a 2-attempt per 15-minute bucket. This page sends a single request with no automatic retries and locks after submission. Existing session records remain in storage until expiry, sign-out, or cleanup.</div>
+    <form id="shutdownForm" novalidate>
+      <label for="confirm">Type SHUT DOWN PREVIEW to confirm</label>
+      <input type="text" id="confirm" autocomplete="off" spellcheck="false" autocapitalize="off" required placeholder="SHUT DOWN PREVIEW" />
+      <label for="secret">Preview Tester Secret</label>
+      <input type="password" id="secret" autocomplete="off" spellcheck="false" autocapitalize="off" required placeholder="64-character hexadecimal secret" minlength="64" maxlength="64" />
+      <button type="submit" id="submitBtn" disabled>Shut Down Preview Testing</button>
+    </form>
+    <div id="status" class="status" role="status" aria-live="polite"></div>
+  </div>
+  <script nonce="${nonce}">
+    (function () {
+      var CONFIRM_PHRASE = 'SHUT DOWN PREVIEW';
+      var HEX_64_RE = /^[0-9a-fA-F]{64}$/;
+      var REQUEST_TIMEOUT_MS = 15000;
+      var MAX_RESPONSE_BYTES = 16384;
+      var ALLOWLISTED_ERRORS = {
+        400: {
+          MALFORMED_BODY: 'Rejected: request payload could not be parsed. Shutdown NOT confirmed.'
+        },
+        401: {
+          UNAUTHORIZED: 'Rejected: invalid tester secret. Shutdown NOT confirmed. Check carefully before trying again in a new page load (shared 2-attempt / 15-minute rate limit applies).'
+        },
+        403: {
+          CSRF_VALIDATION_FAILED: 'Rejected: request origin did not match the configured site origin. Shutdown NOT confirmed.',
+          TESTING_DISABLED: 'Rejected: tester access is currently disabled in server configuration. Shutdown NOT confirmed.'
+        },
+        429: {
+          RATE_LIMIT_EXCEEDED: 'Rate limit exceeded (shared 2-attempt / 15-minute bucket). Shutdown NOT confirmed. Do not retry automatically.'
+        },
+        500: {
+          STORAGE_CONFIG_ERROR: 'Server storage configuration error. Shutdown NOT confirmed. Do not retry automatically.',
+          STORAGE_WRITE_FAILED: 'Server storage write error. Shutdown may be partially applied or NOT applied. Do not retry automatically; verify in the tester browser session.'
+        }
+      };
+
+      var form = document.getElementById('shutdownForm');
+      var confirmInput = document.getElementById('confirm');
+      var secretInput = document.getElementById('secret');
+      var submitBtn = document.getElementById('submitBtn');
+      var statusEl = document.getElementById('status');
+      var locked = false;
+
+      function setStatus(state, message) {
+        statusEl.setAttribute('data-state', state);
+        statusEl.textContent = message;
+        statusEl.style.display = 'block';
+      }
+
+      function updateButtonState() {
+        if (locked) {
+          submitBtn.disabled = true;
+          return;
+        }
+        var validConfirm = confirmInput.value === CONFIRM_PHRASE;
+        var validSecret = HEX_64_RE.test(secretInput.value);
+        submitBtn.disabled = !(validConfirm && validSecret);
+      }
+
+      function isJsonContentType(response) {
+        var raw = response && response.headers && typeof response.headers.get === 'function'
+          ? response.headers.get('content-type')
+          : null;
+        if (typeof raw !== 'string') return false;
+        var mediaType = raw.split(';')[0].trim().toLowerCase();
+        return mediaType === 'application/json';
+      }
+
+      function createAbortError() {
+        var err = new Error('REQUEST_ABORTED');
+        err.name = 'AbortError';
+        return err;
+      }
+
+      function raceWithAbort(promise, signal, onAbort) {
+        if (!signal) return promise;
+        if (signal.aborted) {
+          if (onAbort) onAbort();
+          return Promise.reject(createAbortError());
+        }
+        return new Promise(function (resolve, reject) {
+          var settled = false;
+          function handleAbort() {
+            if (settled) return;
+            settled = true;
+            signal.removeEventListener('abort', handleAbort);
+            if (onAbort) onAbort();
+            reject(createAbortError());
+          }
+          signal.addEventListener('abort', handleAbort);
+          promise.then(
+            function (val) {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', handleAbort);
+              resolve(val);
+            },
+            function (err) {
+              if (settled) return;
+              settled = true;
+              signal.removeEventListener('abort', handleAbort);
+              reject(err);
+            }
+          );
+        });
+      }
+
+      function concatChunks(chunks, totalBytes) {
+        var merged = new Uint8Array(totalBytes);
+        var offset = 0;
+        for (var i = 0; i < chunks.length; i++) {
+          merged.set(chunks[i], offset);
+          offset += chunks[i].byteLength;
+        }
+        if (typeof TextDecoder === 'function') {
+          return new TextDecoder('utf-8').decode(merged);
+        }
+        var out = '';
+        for (var j = 0; j < merged.length; j++) {
+          out += String.fromCharCode(merged[j]);
+        }
+        return out;
+      }
+
+      function readBoundedText(response, maxBytes, signal) {
+        var contentLengthRaw = response && response.headers && typeof response.headers.get === 'function'
+          ? response.headers.get('content-length')
+          : null;
+        if (typeof contentLengthRaw === 'string' && contentLengthRaw.trim() !== '') {
+          var declared = Number(contentLengthRaw);
+          if (Number.isFinite(declared) && declared > maxBytes) {
+            return Promise.reject(new Error('RESPONSE_TOO_LARGE'));
+          }
+        }
+
+        if (response && response.body && typeof response.body.getReader === 'function') {
+          var reader = response.body.getReader();
+          var chunks = [];
+          var total = 0;
+          function cancelReader() {
+            try {
+              var cancelPromise = reader.cancel();
+              if (cancelPromise && typeof cancelPromise.catch === 'function') {
+                cancelPromise.catch(function () {});
+              }
+            } catch (e) {}
+          }
+          function pump() {
+            return raceWithAbort(reader.read(), signal, cancelReader).then(function (step) {
+              if (step.done) {
+                return concatChunks(chunks, total);
+              }
+              var value = step.value;
+              if (value && typeof value.byteLength === 'number') {
+                total += value.byteLength;
+                if (total > maxBytes) {
+                  cancelReader();
+                  throw new Error('RESPONSE_TOO_LARGE');
+                }
+                chunks.push(value);
+              }
+              return pump();
+            });
+          }
+          return pump();
+        }
+
+        return Promise.reject(new Error('STREAM_READER_UNAVAILABLE'));
+      }
+
+      function lookupAllowlistedMessage(status, code) {
+        if (!Object.prototype.hasOwnProperty.call(ALLOWLISTED_ERRORS, status)) return null;
+        var map = ALLOWLISTED_ERRORS[status];
+        if (typeof code !== 'string') return null;
+        if (!Object.prototype.hasOwnProperty.call(map, code)) return null;
+        return map[code];
+      }
+
+      function genericUnconfirmed(status) {
+        return 'Unexpected response (HTTP ' + String(status) + '). Shutdown NOT confirmed. Do not retry automatically.';
+      }
+
+      confirmInput.addEventListener('input', updateButtonState);
+      secretInput.addEventListener('input', updateButtonState);
+
+      form.addEventListener('submit', function (event) {
+        event.preventDefault();
+        if (locked) return;
+
+        var confirmVal = confirmInput.value;
+        var secretVal = secretInput.value;
+        if (confirmVal !== CONFIRM_PHRASE || !HEX_64_RE.test(secretVal)) {
+          updateButtonState();
+          return;
+        }
+
+        locked = true;
+        confirmInput.value = '';
+        secretInput.value = '';
+        confirmInput.disabled = true;
+        secretInput.disabled = true;
+        submitBtn.disabled = true;
+        setStatus('pending', 'Submitting shutdown request...');
+
+        var payload = JSON.stringify({ secret: secretVal, kill: true });
+        secretVal = '';
+
+        var controller = new AbortController();
+        var timeoutId = setTimeout(function () {
+          controller.abort();
+        }, REQUEST_TIMEOUT_MS);
+
+        Promise.resolve()
+          .then(function () {
+            var fetchPromise = fetch('/api/auth?action=tester-kill', {
+              method: 'POST',
+              credentials: 'same-origin',
+              cache: 'no-store',
+              redirect: 'error',
+              headers: { 'Content-Type': 'application/json' },
+              body: payload,
+              signal: controller.signal
+            });
+            payload = '';
+            return raceWithAbort(fetchPromise, controller.signal);
+          })
+          .then(function (response) {
+            var status = response.status;
+            if (!isJsonContentType(response)) {
+              setStatus('unconfirmed', genericUnconfirmed(status));
+              return null;
+            }
+            return readBoundedText(response, MAX_RESPONSE_BYTES, controller.signal).then(function (text) {
+              var parsed;
+              try {
+                parsed = JSON.parse(text);
+              } catch (e) {
+                setStatus('unconfirmed', genericUnconfirmed(status));
+                return;
+              }
+              if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+                setStatus('unconfirmed', genericUnconfirmed(status));
+                return;
+              }
+              if (status === 200) {
+                if (parsed.success === true && parsed.killSwitchActive === true) {
+                  setStatus('confirmed', 'Confirmed (HTTP 200): server reports Preview tester kill switch is active. Verify denial in the signed-in tester browser session.');
+                } else {
+                  setStatus('unconfirmed', genericUnconfirmed(status));
+                }
+                return;
+              }
+              var safeMsg = lookupAllowlistedMessage(status, parsed.error);
+              if (safeMsg) {
+                setStatus('rejected', safeMsg);
+              } else {
+                setStatus('unconfirmed', genericUnconfirmed(status));
+              }
+            });
+          })
+          .catch(function (err) {
+            payload = '';
+            if (err && err.name === 'AbortError') {
+              setStatus('ambiguous', 'Request timed out before a confirmed response. Shutdown may or may not have happened. Do not retry automatically; verify in the tester browser session first.');
+            } else if (err && err.message === 'RESPONSE_TOO_LARGE') {
+              setStatus('unconfirmed', 'Unexpected oversized response. Shutdown NOT confirmed. Do not retry automatically.');
+            } else if (err && err.message === 'STREAM_READER_UNAVAILABLE') {
+              setStatus('unconfirmed', 'Unexpected response format (streaming reader unavailable). Shutdown NOT confirmed. Do not retry automatically.');
+            } else {
+              setStatus('ambiguous', 'Request failed before a confirmed response. Shutdown may or may not have happened. Do not retry automatically; verify in the tester browser session first.');
+            }
+          })
+          .then(function () {
+            clearTimeout(timeoutId);
+          });
+      });
+
+      updateButtonState();
+    })();
+  </script>
+</body>
+</html>`);
+      return;
+    }
+
     if (action === 'tester-access') {
       if (req.method !== 'POST') {
         res.statusCode = 405;
